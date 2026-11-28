@@ -12,8 +12,10 @@ Contract:
   the manifest entry (default 1 each) instead of hardcoding — the values
   flow into the heartbeat → relay scheduler. Bools/garbage fall back.
 * Script upload (POST /caps/script-upload, multipart): extension
-  allowlist (.bat .cmd .ps1 .py .sh .exe), 2 MB cap, numeric collision
-  suffix, atomic write into ``<workspace>/bridge/scripts/``; the JSON
+  allowlist (.bat .cmd .ps1 .py .sh .exe), 2 MB cap, overwrite in place
+  (T-054b — the unversioned ``<name>.<ext>`` is rewritten, never a new
+  versioned file), atomic write into ``<workspace>/bridge/scripts/``; the
+  JSON
   response carries the slugified capability name and the default argv
   per extension (workspace-relative — the Go daemon execs with
   ``cmd.Dir = workspaceDir``, process.go).
@@ -394,12 +396,16 @@ def test_save_script_size_cap(dash_env):
     assert ok, msg
 
 
-def test_save_script_collision_numeric_suffix(dash_env):
-    for _ in range(3):
-        ok, msg, stored = dashboard.save_script("cleanup.py", b"same", dash_env)
+def test_save_script_reupload_overwrites_unversioned_file(dash_env):
+    """T-054b: one file per capability — a re-upload (capability edit)
+    rewrites the SAME unversioned name (fresh bytes + mtime), it never
+    leaves another version-ed file behind."""
+    for payload in (b"first", b"second", b"third"):
+        ok, msg, stored = dashboard.save_script("cleanup.py", payload, dash_env)
         assert ok, msg
-    names = sorted(p.name for p in dashboard.scripts_dir(dash_env).iterdir())
-    assert names == ["cleanup.1.py", "cleanup.2.py", "cleanup.py"]
+    first = dashboard.scripts_dir(dash_env) / "cleanup.py"
+    assert first.read_bytes() == b"third"
+    assert sorted(p.name for p in dashboard.scripts_dir(dash_env).iterdir()) == ["cleanup.py"]
 
 
 @pytest.mark.parametrize("filename,expected", [

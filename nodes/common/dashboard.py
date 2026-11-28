@@ -944,10 +944,12 @@ def save_script(
     """Store one uploaded script atomically (T-030) → ``(ok, message, stored_name)``.
 
     Rules: extension allowlist (:data:`SCRIPT_EXTENSIONS`, case-insensitive),
-    size cap :data:`MAX_SCRIPT_BYTES`, collisions get a numeric suffix
-    (``tool.1.bat``) instead of overwriting. The write is temp+rename, so
-    a concurrent daemon read never sees a partial file.
-    """
+    size cap :data:`MAX_SCRIPT_BYTES`. T-054b: the target is ALWAYS the
+    unversioned ``<name>.<ext>`` — an upload or capability edit OVERWRITES
+    the same file (fresh bytes + mtime, never a new versioned file; the
+    capability version bump stays relay-side in providers.yaml). The write
+    is temp+rename, so a concurrent daemon read never sees a partial file.
+    """  # noqa: D205 — one line per sentence is fine here
     name = sanitize_script_filename(filename)
     if not name or "." not in name:
         return False, "filename missing or has no extension", ""
@@ -964,16 +966,226 @@ def save_script(
         ), ""
     target_dir = scripts_dir(workspace)
     target_dir.mkdir(parents=True, exist_ok=True)
-    stem, suffix = Path(name).stem, Path(name).suffix
     candidate = target_dir / name
-    counter = 0
-    while candidate.exists():
-        counter += 1
-        candidate = target_dir / f"{stem}.{counter}{suffix}"
     tmp = candidate.with_suffix(candidate.suffix + ".tmp")
     tmp.write_bytes(content)
     tmp.replace(candidate)
     return True, str(candidate.name), candidate.name
+
+
+# ---------------------------------------------------------------------------
+# T-054b: one script file per capability — the versioned pile collapses.
+#
+# Field evidence (Ronny 28.11): the old save_script numeric-suffix rule
+# (``tool.1.py``) plus repeated re-uploads left a pile of versioned files
+# behind and the exec searched a file an edit had not written yet. Since
+# T-054b every upload/edit overwrites the unversioned name; existing
+# installs carry the accumulated pile, so the dashboard load runs ONE
+# collapse per process (T-050 probe-once pattern, log-once).
+# ---------------------------------------------------------------------------
+
+_SCRIPTS_COLLAPSE_DONE = False
+
+
+def reset_scripts_collapse_state() -> None:
+    """Test seam: forget the probe-once collapse (next call re-runs it)."""
+    global _SCRIPTS_COLLAPSE_DONE
+    _SCRIPTS_COLLAPSE_DONE = False
+
+
+# ``1``/``1.1``/``1.2.3`` — the dotted version chunks the old suffix rule
+# and repeated re-upload chains appended between the base name and the ext.
+_DOTTED_VERSION_RE = re.compile(r"^(?P<base>.+)\.(?P<ver>\d+(?:\.\d+)*)$")
+_SCRIPTS_REF_RE = re.compile(r"(^|/)scripts/")
+
+
+def _strip_trailing_versions(stem: str) -> str:
+    """``systeminfo.1.1`` → ``systeminfo`` — drop trailing dotted digits.
+
+    Strips ALL trailing digit-dot groups (the field pile grew ``.1`` →
+    ``.1.1`` → ``.1.1.1``); anything not matching ends the loop, so a
+    versioned base only becomes its true base when the trailing chunks
+    are pure version numbers.
+    """
+    while True:
+        m = _DOTTED_VERSION_RE.match(stem)
+        if not m:
+            return stem
+        stem = m.group("base")
+
+
+def _script_stem_and_ext(name: str) -> tuple[str, str] | None:
+    """``name`` → ``(stem, lowercase ext)`` for the script allowlist, else None."""
+    ext = Path(name).suffix.lower()
+    if ext not in SCRIPT_EXTENSIONS:
+        return None
+    return name[: -len(ext)], ext
+
+
+def _scripts_arg_file(element: Any) -> tuple[str, str] | None:
+    """One command element referencing ``scripts/<file>`` → ``(head, file)``.
+
+    ``head`` is the original prefix INCLUDING ``scripts`` + its original
+    separator (``"scripts\\\\"`` / ``"sub/scripts/"``), so a re-pointed
+    token keeps its original shape byte-for-byte except for the file name.
+    Backslash/forward-slash positions match 1:1 (char-for-char normalize),
+    which is the exact match :func:`_references_scripts_dir` uses —
+    ``myscripts/run.py`` is NOT a scripts-dir reference.
+    """
+    if not isinstance(element, str):
+        return None
+    norm = element.replace("\\", "/")
+    m = _SCRIPTS_REF_RE.search(norm)
+    if m is None:
+        return None
+    file_part = norm[m.end():]
+    if not file_part:
+        return None
+    return element[: m.end()], file_part
+
+
+def _repoint_scripts_args(
+    entries: list[dict[str, Any]],
+    collapsed: dict[tuple[str, str], str],
+) -> int:
+    """Rewrite command-args that reference collapsed versioned files.
+
+    Mutates ``entries`` in place; returns the number of entries touched.
+    An arg whose scripts-file resolves (after version-stripping) to a
+    ``(base, ext)`` from ``collapsed`` is rewritten to the unversioned
+    name; args already on the unversioned name stay byte-identical.
+    """
+    touched = 0
+    for entry in entries:
+        cmd = entry.get("command") if isinstance(entry, dict) else None
+        if not isinstance(cmd, list):
+            continue
+        new_cmd: list[Any] = []
+        changed = False
+        for element in cmd:
+            info = _scripts_arg_file(element)
+            if info is None:
+                new_cmd.append(element)
+                continue
+            head, fname = info
+            stem_ext = _script_stem_and_ext(fname)
+            target = (
+                collapsed.get((_strip_trailing_versions(stem_ext[0]), stem_ext[1]))
+                if stem_ext is not None else None
+            )
+            if target is not None and target != fname:
+                new_cmd.append(head + target)
+                changed = True
+            else:
+                new_cmd.append(element)
+        if changed:
+            entry["command"] = new_cmd
+            touched += 1
+    return touched
+
+
+def collapse_versioned_scripts(
+    workspace: Path | None = None,
+    *, path: Path | None = None,
+) -> tuple[int, int]:
+    """Collapse the versioned script pile ONCE per process (T-054b).
+
+    T-050 probe-once pattern: the first call on a dashboard-load does the
+    work and logs, every later call is a zero-cost no-op (reset via
+    :func:`reset_scripts_collapse_state`). Returns ``(files_collapsed,
+    entries_repointed)`` — ``(0, 0)`` when there was nothing to do.
+
+    Steps (the brief's contract):
+
+    * scan ``<workspace>/bridge/scripts/`` for versioned files
+      (``<base>.<dotted-version>.<ext>`` — dotted version chunks stripped
+      all the way down to the base);
+    * a group ``(base, ext)`` only collapses when the BASE CAPABILITY
+      exists in providers.yaml — i.e. an entry's command argument resolves
+      (version-stripped) to that ``(base, ext)``; unreferenced piles
+      (a user's legit ``backup.1.ps1``) are never touched;
+    * the NEWEST variant per base (mtime, name as tie-break) is copied to
+      the unversioned ``<base>.<ext>`` (overwrite, temp+rename), then ALL
+      variants are deleted — one file per capability;
+    * provider entries whose command argument referenced a collapsed
+      versioned file are re-pointed to the unversioned name and the
+      providers.yaml is written back atomically (load-mutate-dump), with
+      the post-mutation recompile so the baked node.yaml rides along.
+
+    Deletion and re-point are strictly per group and happen ONLY after
+    the unversioned copy succeeded — a half-collapse never deletes.
+    """
+    global _SCRIPTS_COLLAPSE_DONE
+    _SCRIPTS_COLLAPSE_DONE = True
+    scripts = scripts_dir(workspace)
+    if not scripts.is_dir():
+        return 0, 0
+    # groups: (base, ext) → versioned variant files (never the plain name)
+    groups: dict[tuple[str, str], list[Path]] = {}
+    for p in sorted(scripts.iterdir()):
+        if not p.is_file():
+            continue
+        stem_ext = _script_stem_and_ext(p.name)
+        if stem_ext is None:
+            continue
+        base = _strip_trailing_versions(stem_ext[0])
+        if base == stem_ext[0]:
+            continue  # already unversioned
+        groups.setdefault((base, stem_ext[1]), []).append(p)
+    if not groups:
+        return 0, 0
+    # only groups whose base a providers.yaml entry references (the base
+    # capability exists) collapse — everything else stays untouched
+    entries = load_providers(path)
+    referred: set[tuple[str, str]] = set()
+    for entry in entries:
+        cmd = entry.get("command") if isinstance(entry, dict) else None
+        if not isinstance(cmd, list):
+            continue
+        for element in cmd:
+            info = _scripts_arg_file(element)
+            if info is None:
+                continue
+            stem_ext = _script_stem_and_ext(info[1])
+            if stem_ext is None:
+                continue
+            referred.add((_strip_trailing_versions(stem_ext[0]), stem_ext[1]))
+    work = {key: files for key, files in groups.items() if key in referred}
+    if not work:
+        return 0, 0
+    collapsed: dict[tuple[str, str], str] = {}
+    collapsed_files = 0
+    for (base, ext), variants in sorted(work.items()):
+        target_name = f"{base}{ext}"
+        target = scripts / target_name
+        newest = max(variants, key=lambda p: (p.stat().st_mtime, p.name))
+        # copy FIRST — the delete pass below only runs when this succeeded
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        try:
+            tmp.write_bytes(newest.read_bytes())
+            tmp.replace(target)
+        except OSError as exc:
+            logger.warning("script collapse: could not write %s: %s", target, exc)
+            tmp.unlink(missing_ok=True)
+            continue
+        try:
+            for variant in variants:
+                variant.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("script collapse: could not delete variants of %s: %s", base, exc)
+            continue
+        collapsed[(base, ext)] = target_name
+        collapsed_files += len(variants)
+    if not collapsed:
+        return 0, 0
+    repointed = _repoint_scripts_args(entries, collapsed)
+    if repointed > 0:
+        _atomic_write_yaml(path or providers_path(), {"providers": entries})
+        _recompile_after_store_mutation()
+    logger.info("script files collapsed to unversioned names (%d)", collapsed_files)
+    if repointed:
+        logger.info("providers entries re-pointed to unversioned script names (%d)", repointed)
+    return collapsed_files, repointed
 
 
 # ---------------------------------------------------------------------------

@@ -1098,6 +1098,11 @@ def _render_dashboard(
     edit_entry: dict[str, Any] | None = None,
 ) -> bytes:
     """The full node dashboard (configured state) — relay-design family."""
+    # T-054b: the dashboard load is the migration probe point (T-050
+    # pattern, probe-once per process + log-once) — the versioned script
+    # pile collapses to the unversioned names and providers.yaml entries
+    # ride along before the capability table renders.
+    dashboard.collapse_versioned_scripts()
     try:
         meta = node_utils.load_meta()
     except FileNotFoundError:

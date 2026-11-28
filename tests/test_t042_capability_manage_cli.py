@@ -470,18 +470,23 @@ def test_script_upload_size_cap_fails(dash_env, capsys, monkeypatch):
     assert not (dash_workspace(dash_env) / "bridge" / "scripts").exists()
 
 
-def test_script_upload_collision_gets_suffix(dash_env, tmp_path, capsys):
+def test_script_upload_reupload_overwrites_unversioned_file(dash_env, tmp_path, capsys):
+    """T-054b: one file per capability — the second upload (an edit)
+    rewrites ``again.sh`` in place; the stored name never carries a version
+    suffix, so the exec argv always references a file that exists."""
     script = tmp_path / "again.sh"
     script.write_text("first", encoding="utf-8")
     cli_capabilities._cmd_capabilities_script_upload(_args(file=str(script)))
     capsys.readouterr()  # flush the first (plain) run's output
+    script.write_text("second", encoding="utf-8")
     rc = cli_capabilities._cmd_capabilities_script_upload(_args(file=str(script), json=True))
 
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["stored_name"] == "again.1.sh"
+    assert payload["stored_name"] == "again.sh"
     scripts = dash_workspace(dash_env) / "bridge" / "scripts"
-    assert {p.name for p in scripts.iterdir()} == {"again.sh", "again.1.sh"}
+    assert {p.name for p in scripts.iterdir()} == {"again.sh"}
+    assert (scripts / "again.sh").read_text(encoding="utf-8") == "second"
 
 
 def test_script_upload_missing_file_fails(dash_env, capsys):
