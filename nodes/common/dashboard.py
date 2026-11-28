@@ -175,13 +175,23 @@ def _validate_provider_fields(fields: dict[str, Any]) -> tuple[dict[str, Any] | 
     entry["cost"] = cost
 
     if ctype == "process":
-        raw_command = (fields.get("command") or "").strip()
-        if not raw_command:
-            return None, "process capabilities require a command (argv template)"
-        argv = parse_command(raw_command)
-        if not argv:
-            return None, "command could not be parsed into an argv list"
+        argv, err = _parse_command_argv(fields.get("command"))
+        if err or argv is None:
+            return None, err or "command could not be parsed into an argv list"
         entry["command"] = argv
+        # T-054 (LEAN): the optional ``interpreter`` head override rides
+        # the entry 1:1 (providers.yaml + spec, the daemon resolves the
+        # field > PATH). Empty field → absent (the T-056 dropdown fills
+        # the command segment; this stays the escape hatch for names/
+        # absolute paths outside the list).
+        raw_interpreter = (fields.get("interpreter") or "").strip()
+        if raw_interpreter:
+            if "\n" in raw_interpreter or "\r" in raw_interpreter:
+                return None, (
+                    f"invalid interpreter {raw_interpreter!r} — a single "
+                    "interpreter name or absolute path (no newlines)"
+                )
+            entry["interpreter"] = raw_interpreter
         # T-054 (Zusatz 5, Ronny 28.11): script capabilities must RUN in
         # the bridge workspace subdir. The upload flow stores scripts under
         # <workspace>/bridge/scripts/ while the daemon execs process
@@ -316,6 +326,95 @@ def parse_command(raw: str) -> list[str]:
         if t:
             cleaned.append(t)
     return cleaned if cleaned else argv
+
+
+# ---------------------------------------------------------------------------
+# T-055: the command field must produce a non-empty list-of-strings — a
+# stringified list (a JSON/repr list pasted into the text field, the
+# dockerlog `starting "['python'"` failure) is rejected LOUDLY at save
+# instead of silently mangling into an unstartable head.
+# ---------------------------------------------------------------------------
+
+STRINGIFIED_COMMAND_HINT = (
+    "command looks like a stringified list ({raw!r}) — configure it as the "
+    "individual argv fields (interpreter / script path) or use script "
+    "upload; no JSON/repr lists in the command field"
+)
+
+# A quote-comma-quote pair: two quoted elements joined by a list
+# separator (`", "` / `', '`) — the repr/JSON signal of ≥2 elements.
+_QUOTE_COMMA_RE = re.compile(r"""["']\s*,\s*(?:\\?["'])""")
+# A quote immediately followed by ``:`` — a JSON object/array KEY
+# signature; an argument like ``{"a": "b"}`` is payload quoting, not a
+# collapsed list.
+_QUOTE_COLON_RE = re.compile(r"""["']\s*:""")
+
+
+def _looks_stringified_list(raw: str) -> bool:
+    """The stringified-list REST-FORM for a non-bracket command text.
+
+    Only quote-open values can carry the bare quoted-element list shape
+    (``"a", "b"`` / ``'a', 'b'``); a program head (``echo "a", "b"``) is
+    legitimate quoted payload. The bracketed forms are handled in
+    :func:`_parse_command_argv` (valid bracket-JSON stays the accepted
+    prefill round-trip form, everything else bracketed is the rep/garbled
+    rest-form).
+    """
+    stripped = (raw or "").strip()
+    if not stripped or stripped[0] not in ("'", '"'):
+        return False
+    if _QUOTE_COLON_RE.search(stripped):
+        return False
+    return bool(_QUOTE_COMMA_RE.search(stripped))
+
+
+def _parse_command_argv(value: Any) -> tuple[list[str] | None, str]:
+    """The ``command`` field → ``(argv, error)`` (T-055 contract).
+
+    ``argv`` must become a non-empty list of strings:
+
+    * a list value must be non-empty and string-only (arrivals from
+      programmatic callers);
+    * a string starting with ``[``: the VALID bracket-JSON list stays the
+      accepted round-trip form (the T-054b/T-054/5a form prefill and the
+      upload response ride it) — a bracket that does NOT parse (Python
+      repr, garbled JSON) or parses to a NON-list (double-stringified)
+      is the stringified-list rest-form and is rejected with the hint;
+    * any other string goes through :func:`parse_command` — with the
+      quote-open bare-list rest-form rejected before it can mangle.
+    """
+    if isinstance(value, list):
+        if not value:
+            return None, "process capabilities require a command (argv template)"
+        if not all(isinstance(el, str) and el.strip() for el in value):
+            return None, (
+                "command must be a list of non-empty strings (or a command "
+                "text the form can parse)"
+            )
+        return list(value), ""
+    if value is not None and not isinstance(value, str):
+        value = str(value)
+    raw = (value or "").strip()
+    if not raw:
+        return None, "process capabilities require a command (argv template)"
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None, STRINGIFIED_COMMAND_HINT.format(raw=raw[:80])
+        if not isinstance(parsed, list):
+            # a JSON *string* (double-stringified list) — the rest-form
+            return None, STRINGIFIED_COMMAND_HINT.format(raw=raw[:80])
+        argv = [str(x) for x in parsed if str(x).strip()]
+        if not argv:
+            return None, "command could not be parsed into an argv list"
+        return argv, ""
+    if _looks_stringified_list(raw):
+        return None, STRINGIFIED_COMMAND_HINT.format(raw=raw[:80])
+    argv = parse_command(raw)
+    if not argv:
+        return None, "command could not be parsed into an argv list"
+    return argv, ""
 
 
 def _recompile_after_store_mutation() -> tuple[bool, str]:
@@ -880,7 +979,9 @@ def build_supervisor() -> McpSupervisor:
 # ---------------------------------------------------------------------------
 
 MAX_SCRIPT_BYTES = 2 * 1024 * 1024
-SCRIPT_EXTENSIONS = (".bat", ".cmd", ".ps1", ".py", ".sh", ".exe")
+# T-056: .js/.mjs joined the allowlist — the extension mapping fills the
+# node interpreter for them, so an upload must accept them.
+SCRIPT_EXTENSIONS = (".bat", ".cmd", ".ps1", ".py", ".js", ".mjs", ".sh", ".exe")
 SCRIPTS_DIRNAME = "scripts"  # under <workspace>/bridge/
 
 
@@ -915,10 +1016,108 @@ def script_command_argv(filename: str) -> list[str]:
         ]
     if ext == ".py":
         return ["python", f"scripts\\{filename}"]
+    # T-056: js/mjs ride the node interpreter (the dropdown's auto-fill
+    # contract — extension → interpreter + argv); a store-hinted head
+    # like bare python/node resolves through the T-054 daemon chain.
+    if ext in (".js", ".mjs"):
+        return ["node", f"scripts\\{filename}"]
     if ext == ".sh":
         return ["bash", f"scripts/{filename}"]
     # .exe (and anything else the allowlist may grow): direct relative path
     return [f"scripts\\{filename}"]
+
+
+# ---------------------------------------------------------------------------
+# T-056: the interpreter dropdown — the script extension auto-fills the
+# launcher segment of the command (Ronny 28.11: „scripte hochladen IO,
+# aber der interpreter wird halbautomatisch per dropdown gesetzt").
+# PURE UX: the command text stays free-form and edited, nothing in the
+# exec path gates on a chosen entry (T-054 rule: class hints, NO
+# extension whitelist) — this maps a choice for the form only.
+# ---------------------------------------------------------------------------
+
+BUNDLE_BADGE = "inklusive im Windows-Image"
+INSTALL_BADGE = "installierbar (hint)"
+
+# launcher argv = script_command_argv's launcher prefix (single source —
+# the upload prefill and the dropdown write the SAME segment shape).
+_INTERPRETER_KEYS = {".ps1": "ps1", ".bat": "bat", ".cmd": "bat", ".py": "py", ".js": "js", ".mjs": "js", ".sh": "sh"}
+
+
+def interpreter_key_for_filename(filename: str) -> str:
+    """The dropdown choice key for one script filename (''→manual)."""
+    ext = Path(sanitize_script_filename(filename)).suffix.lower()
+    return _INTERPRETER_KEYS.get(ext, "manual")
+
+
+def interpreter_choices() -> dict[str, dict[str, Any]]:
+    """The T-056 dropdown table: key → label / launcher argv / badges.
+
+    * ``badge`` — „inklusive im Windows-Image" (bundled) vs
+      „installierbar (hint)" (Store/manager-resolved or installable);
+    * ``hint`` — the install hint shown at the edge of the form;
+    * ``muted`` — dezent gehalten (Windows-Flavor: `.sh` is WSL-only;
+      Linux hosts get an OS-aware list later; `.vbs`/cscript deprecated
+      are NOT offered at all, just the form note).
+    """
+    ps1_argv = script_command_argv("tool.ps1")[:-1]
+    bat_argv = script_command_argv("tool.bat")[:-1]
+    py_argv = script_command_argv("tool.py")[:-1]
+    js_argv = script_command_argv("tool.js")[:-1]
+    return {
+        "manual": {
+            "label": "Manuell (command frei eintragen)",
+            "argv": [],
+            "badge": "",
+            "cls": "",
+            "hint": "",
+            "muted": False,
+        },
+        "ps1": {
+            "label": "PowerShell-Script (.ps1) — powershell -ExecutionPolicy Bypass -File",
+            "argv": ps1_argv,
+            "badge": BUNDLE_BADGE,
+            "cls": "ok",
+            "hint": "",
+            "muted": False,
+        },
+        "bat": {
+            "label": "Windows-Batch (.bat/.cmd) — cmd /c",
+            "argv": bat_argv,
+            "badge": BUNDLE_BADGE,
+            "cls": "ok",
+            "hint": "",
+            "muted": False,
+        },
+        "py": {
+            "label": "Python-Script (.py) — python",
+            "argv": py_argv,
+            "badge": INSTALL_BADGE,
+            "cls": "muted",
+            "hint": (
+                "bare python resolves via Windows Store python manager "
+                "(Settings → Apps → python, T-054) oder PATH — fehlt es, "
+                "installiert der Store-Manager/Winget"
+            ),
+            "muted": False,
+        },
+        "js": {
+            "label": "Node.js-Script (.js/.mjs) — node",
+            "argv": js_argv,
+            "badge": INSTALL_BADGE,
+            "cls": "muted",
+            "hint": "`winget install NodeJS` — fehlt node, trägt das T-054 missing_interpreter-Envelope den Hinweis",
+            "muted": False,
+        },
+        "sh": {
+            "label": "Shell (.sh) — Windows-Flavor: bash via WSL (dezent)",
+            "argv": script_command_argv("tool.sh")[:-1],
+            "badge": INSTALL_BADGE,
+            "cls": "muted",
+            "hint": ".sh läuft im Windows-Flavor nur mit WSL-bash — Linux-Hosts bekommen eine OS-aware Liste später",
+            "muted": True,
+        },
+    }
 
 
 def slugify_capability_name(filename: str) -> str:

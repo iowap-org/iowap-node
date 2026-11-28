@@ -635,6 +635,30 @@ def _capability_rows(providers: list[dict[str, Any]], bridge_cfg: dict[str, Any]
     return "".join(rows)
 
 
+def _interpreter_option_html() -> str:
+    """The T-056 dropdown options (server-rendered from the choice table).
+
+    Every option carries its launcher argv (``data-argv``, bracket-JSON)
+    plus badge/hint data; the ``.sh`` choice renders disabled/muted (the
+    Windows-Flavor dezent state — Linux hosts get an OS-aware list
+    later); ``.vbs``/cscript (deprecated) are NOT offered at all.
+    """
+    options = []
+    for key, choice in dashboard.interpreter_choices().items():
+        label = choice["label"] + (f" ({choice['badge']})" if choice["badge"] else "")
+        selected = " selected" if key == "manual" else ""
+        disabled = " disabled" if choice["muted"] else ""
+        options.append(
+            f"<option value='{_esc(key)}'"
+            f" data-argv='{_esc(json.dumps(choice['argv']))}'"
+            f" data-badge='{_esc(choice['badge'])}'"
+            f" data-cls='{_esc(choice['cls'])}'"
+            f" data-hint='{_esc(choice['hint'])}'"
+            f"{disabled}{selected}>{_esc(label)}</option>"
+        )
+    return "".join(options)
+
+
 def _capability_form(entry: dict[str, Any] | None) -> str:
     """The add/edit capability form card (T-036: edit mode prefills the entry).
 
@@ -675,6 +699,10 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
         if edit and isinstance(vals.get("command"), list)
         else ""
     )
+    # T-056: the interpreter dropdown (extension-aware launcher) plus the
+    # T-054 escape-hatch input — an edit prefill round-trips both.
+    v_interpreter = _esc(vals.get("interpreter") or "")
+    interp_options = _interpreter_option_html()
     v_glob = _esc(vals.get("artifacts_glob") or "")
     v_workspace = _esc(vals.get("workspace") or "")
     v_health = _esc(vals.get("health_url") or "")
@@ -709,9 +737,16 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
     <input type='checkbox' name='long_run' style='width:auto'{checked_long_run}> Long-running task (minutes+)</label>
   <h2>process fields</h2>
   <div class='fields'>
+    <div><label>Interpreter (Script-Typ halbautomatisch per Dropdown)</label>
+      <select id='cap_interp' style='width:100%'>{interp_options}</select>
+      <span id='cap_interp_badge' class='badge muted' style='margin-top:.25rem'></span>
+      <span id='cap_interp_hint' class='note'></span></div>
     <div><label>Command (argv template)</label>
       <input name='command' id='cap_command' class='mono' value='{v_command}'
              placeholder="python C:/scripts/cleanup.py --target {{{{target}}}}"></div>
+    <div><label>Interpreter-Feld (T-054 Ausweichmöglichkeit, optional)</label>
+      <input name='interpreter' id='cap_interpreter' class='mono' value='{v_interpreter}'
+             placeholder='C:/Python312/python.exe (Name oder absoluter Pfad)'></div>
     <div><label>Artifacts glob (workspace-relative, optional)</label>
       <input name='artifacts_glob' class='mono' value='{v_glob}' placeholder='out/*.png'></div>
     <div><label>Workspace subdir (optional, e.g. bridge)</label>
@@ -724,9 +759,15 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
             onclick="document.getElementById('cap_script').click()">Script w&auml;hlen&hellip;</button>
     <span id='cap_script_status' class='note'></span><br>
     Datei-Upload nach <code>&lt;workspace&gt;/bridge/scripts/</code> (max.
-    {_esc(dashboard.MAX_SCRIPT_BYTES // (1024 * 1024))} MB; .bat .cmd .ps1 .py .sh .exe).
-    Name + Command werden automatisch vorbelegt und bleiben editierbar —
-    Script-Capabilities laufen im <code>bridge</code>-Workspace-Subdir, so
+    {_esc(dashboard.MAX_SCRIPT_BYTES // (1024 * 1024))} MB; .bat .cmd .ps1 .py .js .mjs .sh .exe).
+    Der Interpreter wird aus der Datei-Extension halbautomatisch vorbelegt
+    (Dropdown) und bleibt editierbar — manuelle Eintr&auml;ge im
+    Command-Feld gewinnen immer. .sh l&auml;uft im Windows-Flavor nur via
+    WSL (dezent gehalten — Linux-Hosts bekommen eine OS-aware Liste
+    sp&auml;ter); .vbs/cscript sind deprecated und werden nicht angeboten.
+    F&uuml;r Interpreter au&szlig;erhalb der Liste dient das
+    Interpreter-Feld. Script-Capabilities laufen im
+    <code>bridge</code>-Workspace-Subdir, so
     dass relative <code>scripts/...</code>-Pfade aufgel&ouml;st werden
     (workspace: <code>bridge</code> wird automatisch gesetzt, solange nicht
     explizit anders vergeben).
@@ -734,11 +775,73 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
   <script>
   (function () {{
     var input = document.getElementById('cap_script');
+    var interpSel = document.getElementById('cap_interp');
+    var capCmd = document.getElementById('cap_command');
+    var capBadge = document.getElementById('cap_interp_badge');
+    var capHint = document.getElementById('cap_interp_hint');
+    var launcherLen = 0; // launcher tokens currently leading cap_command
+
+    function setBadge() {{
+      if (!interpSel || !capBadge) return;
+      var opt = interpSel.options[interpSel.selectedIndex];
+      capBadge.textContent = opt.dataset.badge || '';
+      capBadge.className = 'badge ' + (opt.dataset.cls || 'muted');
+      capHint.textContent = opt.dataset.hint || '';
+    }}
+
+    function parsedCmd() {{
+      try {{
+        var v = JSON.parse(capCmd.value);
+        return Array.isArray(v) ? v.map(String) : null;
+      }} catch (e) {{ return null; }}
+    }}
+
+    // Edit-prefill sync: match the stored launcher against the choice
+    // table; no match (or a free-text command) stays manual — the stored
+    // text keeps winning (user-edit gewinnt, round-trip-safe).
+    function syncDropdownFromCommand() {{
+      if (!interpSel || !capCmd) return;
+      var argv = parsedCmd();
+      if (!argv) {{ interpSel.value = 'manual'; launcherLen = 0; setBadge(); return; }}
+      var opts = interpSel.options;
+      for (var i = 0; i < opts.length; i++) {{
+        var base;
+        try {{ base = JSON.parse(opts[i].dataset.argv || '[]'); }} catch (e) {{ base = []; }}
+        if (Array.isArray(base) && base.length && argv.length > base.length) {{
+          var match = base.every(function (el, j) {{ return argv[j] === el; }});
+          if (match) {{ interpSel.value = opts[i].value; launcherLen = base.length; setBadge(); return; }}
+        }}
+      }}
+      interpSel.value = 'manual'; launcherLen = 0; setBadge();
+    }}
+
+    if (interpSel) {{
+      interpSel.addEventListener('change', function () {{
+        var opt = interpSel.options[interpSel.selectedIndex];
+        var base;
+        try {{ base = JSON.parse(opt.dataset.argv || '[]'); }} catch (e) {{ base = []; }}
+        if (Array.isArray(base) && base.length) {{
+          var argv = parsedCmd();
+          if (argv) {{
+            // dropdown change rewrites ONLY the launcher segment; the
+            // script path and trailing args survive
+            capCmd.value = JSON.stringify(base.concat(argv.slice(launcherLen)));
+            launcherLen = base.length;
+          }} else {{
+            // free-text command: replace the first token with the launcher
+            var tail = capCmd.value.replace(/^\\s*\\S*/, '');
+            capCmd.value = base.join(' ') + (tail ? ' ' + tail : '');
+          }}
+        }}
+        setBadge();
+      }});
+      syncDropdownFromCommand();
+    }}
     if (!input) return;
     input.addEventListener('change', function () {{
-      var file = input.files && input.files[0];
+      if (!input.files || !input.files[0]) return;
+      var file = input.files[0];
       var status = document.getElementById('cap_script_status');
-      if (!file) return;
       status.textContent = 'Lade ' + file.name + ' hoch\\u2026';
       var reader = new FileReader();
       reader.onload = function () {{
@@ -751,6 +854,11 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
             var nameInput = document.getElementById('cap_name');
             if (nameInput && !nameInput.readOnly) nameInput.value = data.name;
             document.getElementById('cap_command').value = JSON.stringify(data.command);
+            if (interpSel) {{
+              interpSel.value = data.interpreter_key || 'manual';
+              launcherLen = data.launcher_len || 0;
+              setBadge();
+            }}
             status.textContent = 'Gespeichert als ' + data.stored;
           }})
           .catch(function (exc) {{ status.textContent = 'Upload fehlgeschlagen: ' + exc; }});
@@ -1734,6 +1842,13 @@ class OnboardingHandler(BaseHTTPRequestHandler):
             self._send(400, json.dumps({"ok": False, "error": message}).encode(),
                        "application/json")
             return
+        # T-056: the upload response drives the interpreter dropdown —
+        # extension → choice key + how many leading argv tokens are the
+        # launcher segment (manual choices carry 0).
+        choice = dashboard.interpreter_key_for_filename(stored)
+        launcher_len = 0
+        if choice != "manual":
+            launcher_len = max(len(dashboard.script_command_argv(stored)) - 1, 0)
         self._send(
             200,
             json.dumps({
@@ -1741,6 +1856,8 @@ class OnboardingHandler(BaseHTTPRequestHandler):
                 "stored": stored,
                 "name": dashboard.slugify_capability_name(stored),
                 "command": dashboard.script_command_argv(stored),
+                "interpreter_key": choice,
+                "launcher_len": launcher_len,
             }).encode(),
             "application/json",
         )
