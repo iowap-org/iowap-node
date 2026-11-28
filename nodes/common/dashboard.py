@@ -1120,6 +1120,11 @@ def collapse_versioned_scripts(
     scripts = scripts_dir(workspace)
     if not scripts.is_dir():
         return 0, 0
+    # an explicit workspace carries BOTH paths — the providers.yaml is read
+    # under it too (the image-side probe passes a tmp workspace; the
+    # dashboard load path passes nothing and rides the env workspace)
+    if path is None and workspace is not None:
+        path = workspace / "bridge" / "providers.yaml"
     # groups: (base, ext) → versioned variant files (never the plain name)
     groups: dict[tuple[str, str], list[Path]] = {}
     for p in sorted(scripts.iterdir()):

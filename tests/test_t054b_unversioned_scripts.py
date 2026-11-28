@@ -176,6 +176,29 @@ def test_migration_collapses_pile_and_repoints_providers(dash_env, caplog):
                for r in caplog.records)
 
 
+def test_migration_explicit_workspace_carries_the_providers_path(dash_env, monkeypatch):
+    """API consistency: an explicit ``workspace`` also carries WHERE the
+    providers.yaml lives — the image-side probe (no env, workspace=ws) must
+    behave exactly like the dashboard-load path, never collapse a pile
+    against an env-derived empty registry."""
+    monkeypatch.delenv("IOWAP_WORKSPACE_DIR", raising=False)
+    scripts = _scripts(dash_env)
+    scripts.mkdir(parents=True, exist_ok=True)
+    (scripts / "systeminfo.1.py").write_bytes(b"v1")
+    os.utime(scripts / "systeminfo.1.py", (1000, 1000))
+    (scripts / "systeminfo.1.1.py").write_bytes(b"v11")
+    os.utime(scripts / "systeminfo.1.1.py", (2000, 2000))
+    _write_providers((dash_env / "workspace") / "bridge" / "providers.yaml", [
+        _provider_args("systeminfo", ["python", "scripts\\systeminfo.1.1.py"]),
+    ])
+
+    files, repoints = dashboard.collapse_versioned_scripts(dash_env / "workspace")
+
+    assert (files, repoints) == (2, 1)
+    assert sorted(p.name for p in scripts.iterdir()) == ["systeminfo.py"]
+    assert (scripts / "systeminfo.py").read_bytes() == b"v11"
+
+
 def test_migration_leaves_unreferenced_piles_untouched(dash_env):
     """A pile whose base capability is referenced NOWHERE stays as-is —
     the user's legit version-esque script names never get eaten."""
