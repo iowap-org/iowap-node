@@ -23,9 +23,11 @@ transition and becomes the full node dashboard (T-021):
     workspace ``bridge/providers.yaml`` registry — create (process/http),
     delete, and the publish toggle (node.yaml ``bridge.allowlist`` /
     ``auto_publish`` + daemon SIGHUP).
-  - MCP: enable/disable of the in-container MCP process, bearer rotation
-    (``~/.relay/mcp_bearer`` + supervisor restart) and the four SPEC §9
-    snippets rendered with the CURRENT bearer.
+  - MCP: enable/disable of the in-container MCP process and bearer
+    rotation (``~/.relay/mcp_bearer`` + supervisor restart). Since T-057
+    the section renders NO config snippets: clients configure themselves
+    over agent tokens (section below) — the primary bearer stays
+    operator-only and is never displayed anywhere.
 
 ``POST /configure`` writes the config files the blank-start node expects
 (``relay_config.json`` + ``node.yaml`` — an existing node.yaml's
@@ -46,6 +48,13 @@ verification cut-off) and the caps-manage toggle — all backed by
 volume. The primary bearer itself is never rendered here (T-016e keeps
 its rotate flow).
 
+T-057 turns the create form into a target dropdown
+(``claude | codex | hermes | pi | opencode | custom``, default
+``claude``) with an OPTIONAL name (empty name → the target value names
+the agent). The show-once render carries the target-specific config
+instructions (built from the SPEC §9 formats) with the fresh token —
+after that first render the token is gone from every later HTML.
+
 Security: the server is loopback-mapped on the host (compose profile —
 mirroring the MCP port 7781) and unauthenticated by design: it can only
 be reached from the node host itself, the same trust level as the T-017
@@ -61,6 +70,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -185,62 +195,132 @@ _mcp_port = mcp_port  # internal alias usable while the parameter shadows the na
 
 
 # ---------------------------------------------------------------------------
-# MCP-Bearer snippets (SPEC §9 — the four golden formats)
+# Agent-token target snippets (T-057) — the SPEC §9 formats, parametrisiert
+# per fresh agent token instead of the primary bearer
 # ---------------------------------------------------------------------------
 
+# The create-form dropdown (T-057): the gängigen MCP clients, custom last.
+AGENT_TARGETS: tuple[str, ...] = (
+    "claude",
+    "codex",
+    "hermes",
+    "pi",
+    "opencode",
+    "custom",
+)
+AGENT_TARGET_LABELS: dict[str, str] = {
+    "claude": "Claude Desktop / Claude Code",
+    "codex": "Codex (config.toml)",
+    "hermes": "Hermes",
+    "pi": "pi",
+    "opencode": "OpenCode (opencode.json)",
+    "custom": "Custom MCP client",
+}
+# The form's dropdown default (T-057): without an explicit target the
+# create POST defaults to claude — the same value an unspecified/empty
+# name falls back to (name := target).
+_DEFAULT_AGENT_TARGET = "claude"
 
-def mcp_snippets(bearer: str, mcp_port: int | None = None) -> dict[str, str]:
-    """The four SPEC §9 config snippets for the node's HTTP-MCP endpoint.
 
-    ``bearer`` is the node's CURRENT runtime bearer (``~/.relay/mcp_bearer``
-    since T-021, falling back to the ``IOWAP_MCP_BEARER`` env). Callers
-    render a "no bearer yet" note when neither exists — this function
-    always formats, never checks.
+def agent_snippets(token: str, target: str, mcp_port: int | None = None) -> str:
+    """Target-specific config instructions for ONE fresh agent token.
+
+    ``token`` is the RAW agent token — callers render it ONLY in the
+    show-once response, never again (T-035 hash-only). ``target`` is one
+    of :data:`AGENT_TARGETS`: the snippets reuse the established SPEC §9
+    shapes (hermes one-liner, claude ``mcpServers`` JSON, codex
+    ``config.toml`` block) plus opencode/pi/custom, parametrisiert with
+    ``http://127.0.0.1:<mcp-port>/mcp`` and the agent bearer.
     """
+    if target not in AGENT_TARGETS:
+        raise ValueError(
+            f"agent target must be one of {', '.join(AGENT_TARGETS)}, got {target!r}"
+        )
     port = mcp_port if mcp_port is not None else _mcp_port()
     url = f"http://127.0.0.1:{port}/mcp"
-    return {
-        "hermes": (
-            f"hermes mcp add iowap --url {url} "
-            f'--header "Authorization: Bearer {bearer}"'
-        ),
-        "claude": json.dumps(
+    header = f"Authorization: Bearer {token}"
+    if target == "claude":
+        return json.dumps(
             {
                 "mcpServers": {
                     "iowap": {
                         "type": "http",
                         "url": url,
-                        "headers": {"Authorization": f"Bearer {bearer}"},
+                        "headers": {"Authorization": header[len("Authorization: "):]},
                     }
                 }
             },
             indent=2,
-        ),
-        "codex": (
+        )
+    if target == "codex":
+        return (
             "[mcp_servers.iowap]\n"
             f'url = "{url}"\n'
-            f'http_headers = {{ "Authorization" = "Bearer {bearer}" }}'
-        ),
-        # T-016f: the streamable-HTTP transport requires the MCP handshake —
-        # initialize first (the response carries an Mcp-Session-Id header),
-        # then further calls WITH that session id. A single-shot curl gets
-        # "-32600 Missing session ID" and looks like a server bug.
-        "curl": (
-            "# 1) Handshake: initialize - die Antwort hat einen Mcp-Session-Id Header\n"
-            "curl -i -X POST " + url + " -H \"Authorization: Bearer " + bearer + "\" "
-            "-H \"Content-Type: application/json\" "
-            "-H \"Accept: application/json, text/event-stream\" "
-            "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
-            "\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
-            "\"clientInfo\":{\"name\":\"probe\",\"version\":\"1.0\"}}}'\n"
-            "# 2) Weitere Calls MIT der Session-ID (z.B. tools/list):\n"
-            "curl -X POST " + url + " -H \"Authorization: Bearer " + bearer + "\" "
-            "-H \"Mcp-Session-Id: <ID aus Schritt 1>\" "
-            "-H \"Content-Type: application/json\" "
-            "-H \"Accept: application/json, text/event-stream\" "
-            "-d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}'"
-        ),
-    }
+            f'http_headers = {{ "Authorization" = "Bearer {token}" }}'
+        )
+    if target == "hermes":
+        return (
+            "hermes mcp add iowap --url " + url + ' --header "' + header + '"'
+            "\n# danach /reload-mcp (oder eine neue Session) — der MCP-Client"
+            " verbindet sich mit DIESEM Token"
+        )
+    if target == "opencode":
+        # Verified against the opencode docs (mcp-servers): V2 placements are
+        # mcp.servers.<name> with type "remote"; `oauth: false` marks a
+        # header-credential-only endpoint (this server does no OAuth).
+        return json.dumps(
+            {
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "servers": {
+                        "iowap": {
+                            "type": "remote",
+                            "url": url,
+                            "oauth": False,
+                            "headers": {
+                                "Authorization": header[len("Authorization: "):]
+                            },
+                        }
+                    }
+                },
+            },
+            indent=2,
+        )
+    if target == "pi":
+        return (
+            "pi — MCP settings (generic HTTP client):\n"
+            f"endpoint: {url}\n"
+            f"header:   {header}\n"
+            + _mcp_probe_snippet(url, token)
+        )
+    # custom
+    return (
+        f"endpoint: {url}\n"
+        f"header:   {header}\n"
+        + _mcp_probe_snippet(url, token)
+    )
+
+
+def _mcp_probe_snippet(url: str, token: str) -> str:
+    """The T-016f two-step live probe (streamable HTTP needs the handshake)."""
+    return (
+        "# Live-Probe (T-016f: der Streamable-HTTP-Transport braucht den"
+        " Handshake —\n"
+        "# Schritt 1 initialisiert, die Antwort trägt einen Mcp-Session-Id"
+        " Header):\n"
+        "curl -i -X POST " + url + " -H \"Authorization: Bearer " + token + "\" "
+        "-H \"Content-Type: application/json\" "
+        "-H \"Accept: application/json, text/event-stream\" "
+        "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+        "\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},"
+        "\"clientInfo\":{\"name\":\"probe\",\"version\":\"1.0\"}}}'\n"
+        "# 2) Weitere Calls MIT der Session-ID (z.B. tools/list):\n"
+        "curl -X POST " + url + " -H \"Authorization: Bearer " + token + "\" "
+        "-H \"Mcp-Session-Id: <ID aus Schritt 1>\" "
+        "-H \"Content-Type: application/json\" "
+        "-H \"Accept: application/json, text/event-stream\" "
+        "-d '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}'"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -422,8 +502,13 @@ def _status_pill(token: dict | None) -> str:
     return "<span class='pill ok'><span class='dot'></span>registered</span>"
 
 
-def _mcp_section(banner_bearer: str | None = None) -> str:
-    """MCP status + control buttons + SPEC §9 snippets (current bearer)."""
+def _mcp_section() -> str:
+    """MCP status + control buttons (T-057: NO bearer tokens/snippets).
+
+    Status and the primary rotation stay — the per-client config
+    instructions live in the Agent-Tokens create flow (T-057); the
+    primary bearer is operator access and belongs in no client config.
+    """
     sup = dashboard.build_supervisor()
     running = sup.is_running()
     if running:
@@ -436,25 +521,6 @@ def _mcp_section(banner_bearer: str | None = None) -> str:
     else:
         status = "<span class='pill'><span class='dot'></span>stopped</span>"
 
-    bearer = banner_bearer if banner_bearer is not None else dashboard.current_bearer()
-    if bearer:
-        snips = mcp_snippets(bearer)
-        snippets = f"""
-<p class='note'>Primary bearer (operator) — config snippets:</p>
-<dl>
-  <dt>Hermes</dt><dd><pre>{_esc(snips['hermes'])}</pre></dd>
-  <dt>Claude Desktop / Claude Code</dt><dd><pre>{_esc(snips['claude'])}</pre></dd>
-  <dt>Codex (config.toml)</dt><dd><pre>{_esc(snips['codex'])}</pre></dd>
-  <dt>Live probe (curl)</dt><dd><pre>{_esc(snips['curl'])}</pre></dd>
-</dl>"""
-    else:
-        snippets = (
-            "<p class='note'>Bearer not provisioned yet — generate the "
-            "<strong>primary (operator)</strong> bearer below. Agents should "
-            "not share it: give each agent its own token in the Agent-Tokens "
-            "section (per-task bound, caps:manage off by default).</p>"
-        )
-
     return f"""
 <div class='card'>
   <div style='display:flex;align-items:center;gap:1rem;flex-wrap:wrap'>
@@ -466,16 +532,14 @@ def _mcp_section(banner_bearer: str | None = None) -> str:
     <form class='inline' method='post' action='/mcp/bearer/rotate'>
       <button class='btn btn-primary' type='submit'>Generate new Bearer</button></form>
   </div>
-  <p class='note'>Service status + primary (operator) access: the MCP
-  endpoint serves tools over HTTP on port
-  <code>{_esc(dashboard.mcp_port())}</code> (loopback-mapped to the host).
-  The bearer shown here is the <strong>primary (operator)</strong> bearer —
-  full access to this node. Agents should get their own tokens in the
-  <strong>Agent-Tokens</strong> section below (each bound to its own tasks,
-  caps:manage gated) instead of sharing this one. The primary bearer is
-  stored in <code>~/.relay/mcp_bearer</code>; generating a new one restarts
-  the MCP process so it serves the new token immediately.</p>
-  {snippets}
+  <p class='note'><strong>Clients konfigurieren sich über Agent-Tokens
+  (Abschnitt darunter) — der primary Bearer ist Operator-Zugang und
+  gehört nicht ins Config-Tracking.</strong> The MCP endpoint serves
+  tools over HTTP on port <code>{_esc(dashboard.mcp_port())}</code>
+  (loopback-mapped to the host). The primary bearer (stored in
+  <code>~/.relay/mcp_bearer</code>) is never displayed in this dashboard;
+  <em>Generate new Bearer</em> restarts the MCP process with the new
+  operator token — agent tokens keep working through the rotation.</p>
 </div>"""
 
 
@@ -484,8 +548,9 @@ def _agent_rows(agents: list[dict[str, Any]]) -> str:
     if not agents:
         return (
             "<tr><td colspan='5' class='note'>No agent tokens yet — every "
-            "MCP client currently uses the primary bearer above; create one "
-            "per agent to scope it to its own tasks.</td></tr>"
+            "MCP client currently uses the primary bearer of the operator; "
+            "create one per client below (the dropdown picks the target, "
+            "an empty name defaults to the target value).</td></tr>"
         )
     rows = []
     for entry in agents:
@@ -530,13 +595,32 @@ def _agent_rows(agents: list[dict[str, Any]]) -> str:
     return "".join(rows)
 
 
-def _agents_section(agent_token: str | None = None) -> str:
-    """Agent-token management (T-035 P1c): list, show-once create, revoke, toggle.
+# T-057 form-refresh guard (process-local, single loopback user): the
+# create form carries a fresh nonce per render; a SUCCESSFUL create
+# spends exactly that nonce. An F5 on the create response re-POSTs the
+# SAME (already spent) nonce — the handler answers with a 200 banner and
+# never re-issues the show-once token or a duplicate store entry. A new
+# form load (GET) always carries a fresh nonce, so a deliberate second
+# create is untouched.
+_LAST_CREATE_NONCE: str | None = None
+
+
+def form_nonce() -> str:
+    """A fresh one-shot nonce for the agent-token create form (T-057)."""
+    return secrets.token_urlsafe(8)
+
+
+def _agents_section(agent_token: str | None = None, agent_target: str | None = None) -> str:
+    """Agent-token management (T-035 P1c + T-057 dropdown flow).
 
     The raw token is rendered EXACTLY ONCE — the caller passes it right
-    after ``create``; every later render shows only the id list. The
-    PRIMARY bearer is never displayed here (T-016e rotate flow keeps that
-    job).
+    after ``create``; every later render shows only the id list. T-057:
+    the show-once render carries the target-specific config instructions
+    (``agent_target`` from the create POST, default claude); the create
+    form is the target dropdown with an optional name (empty name → the
+    target value names the agent). The PRIMARY bearer is never displayed
+    here (T-016e rotate flow keeps that job; since T-057 it is not
+    rendered anywhere).
     """
     try:
         agents = agent_tokens.load_agents()
@@ -546,14 +630,20 @@ def _agents_section(agent_token: str | None = None) -> str:
 
     show_once = ""
     if agent_token is not None:
+        target = agent_target if agent_target in AGENT_TARGETS else _DEFAULT_AGENT_TARGET
         show_once = f"""
   <div class='flash ok mono' style='word-break:break-all;font-size:.9rem'>
     {_esc(agent_token)}
   </div>
-  <p class='note'>Copy it now — this token is <strong>shown only this
-  once</strong>; the store keeps only its SHA-256 hash. Give it to exactly
-  one agent (its MCP header <code>Authorization: Bearer &lt;token&gt;</code>
-  replaces the shared primary bearer in that agent's URL config).</p>"""
+  <p class='note' style='margin-bottom:.4rem'>Copy it now — this token is
+  <strong>shown only this once</strong>; the store keeps only its SHA-256
+  hash. Configure <strong>{_esc(AGENT_TARGET_LABELS[target])}</strong>
+  (target <code>{_esc(target)}</code>) with <em>exactly</em> this
+  token:</p>
+  <pre class='mono' style='white-space:pre-wrap;font-size:.85rem;
+      border:1px solid var(--border);border-radius:.5rem;
+      padding:.7rem;background:var(--panel2)'>{
+      _esc(agent_snippets(agent_token, target))}</pre>"""
 
     return f"""
 <div class='card'>
@@ -572,14 +662,23 @@ def _agents_section(agent_token: str | None = None) -> str:
   </table>
   </div>
   <form method='post' action='/agents/create' style='margin-top:1rem'>
-    <input type='text' name='name' placeholder='agent name (e.g. hermes-laptop)'
-           required style='padding:.5rem .7rem;border-radius:.5rem;
+    <select name='target' style='padding:.5rem .7rem;border-radius:.5rem;
+           border:1px solid var(--border);background:var(--panel2);color:var(--text)'>{
+        "".join(
+            f"<option value='{target}'"
+            + (" selected" if target == _DEFAULT_AGENT_TARGET else "")
+            + f">{_esc(AGENT_TARGET_LABELS[target])} ({target})</option>"
+            for target in AGENT_TARGETS
+        )}</select>
+    <input type='text' name='name' placeholder='agent name (optional — defaults to the target)'
+           style='padding:.5rem .7rem;border-radius:.5rem;
            border:1px solid var(--border);background:var(--panel2);color:var(--text)'>
+    <input type='hidden' name='form_nonce' value='{form_nonce()}'>
     <button class='btn btn-primary' type='submit'>Create token</button>
   </form>
   <p class='note'>Tokens live on the dedicated <code>/data/agents</code>
   volume (hashes only, 0600). Agents see their submitted tasks only
-  (primary bearer = full access, unchanged); <em>Allow caps-manage</em>
+  (primary bearer = operator, unchanged); <em>Allow caps-manage</em>
   additionally grants an agent the capability_* MCP tools.</p>
 </div>"""
 
@@ -1201,8 +1300,8 @@ def _render_dashboard(
     *,
     banner: str | None = None,
     error: str | None = None,
-    bearer_override: str | None = None,
     agent_token: str | None = None,
+    agent_target: str | None = None,
     edit_entry: dict[str, Any] | None = None,
 ) -> bytes:
     """The full node dashboard (configured state) — relay-design family."""
@@ -1291,9 +1390,9 @@ def _render_dashboard(
 <h2>Budget &amp; Busy</h2>
 {_budget_section()}
 <h2>MCP endpoint</h2>
-{_mcp_section(bearer_override)}
+{_mcp_section()}
 <h2>Agent-Tokens</h2>
-{_agents_section(agent_token)}
+{_agents_section(agent_token, agent_target)}
 <p class='note'>If the relay shows the node as <em>pending</em>, an admin
 must approve it first. The daemon picks config changes up automatically
 (SIGHUP / next poll).</p>
@@ -1646,28 +1745,48 @@ def _handle_dashboard_post(path: str, form: dict[str, list[str]]) -> tuple[int, 
                 return 200, _render_dashboard(banner=msg)
             return 500, _render_dashboard(error=msg)
         elif path == "/mcp/bearer/rotate":
-            bearer, restarted = dashboard.rotate_bearer(dashboard.build_supervisor())
+            # T-057: the primary bearer is NOT displayed anywhere — a
+            # rotation only restarts the MCP process with the new
+            # operator token; clients keep using their agent tokens.
+            _bearer, restarted = dashboard.rotate_bearer(dashboard.build_supervisor())
             note = " — MCP process restarted with the new token" if restarted else ""
-            return 200, _render_dashboard(
-                banner=f"New bearer generated{note}", bearer_override=bearer
-            )
+            return 200, _render_dashboard(banner=f"New bearer generated{note}")
         elif path == "/agents/create":
             # T-035 P1c: show-once — the raw token rides THIS render only.
+            # T-057: dropdown target (default claude), optional name
+            # (empty name → the target value names the agent) and the
+            # form-refresh guard (a re-POSTed spent nonce does not
+            # re-issue the show-once token or duplicate the store).
+            global _LAST_CREATE_NONCE
             name = (form.get("name") or [""])[0].strip()
-            if not name:
-                return 400, _render_dashboard(error="agent name is required")
+            target = (form.get("target") or [""])[0].strip() or _DEFAULT_AGENT_TARGET
+            nonce = (form.get("form_nonce") or [""])[0]
+            if target not in AGENT_TARGETS:
+                return 400, _render_dashboard(
+                    error=f"agent target unknown: {target!r} "
+                          f"— use one of {', '.join(AGENT_TARGETS)}"
+                )
+            if nonce and nonce == _LAST_CREATE_NONCE:
+                return 200, _render_dashboard(
+                    banner="This create form was already submitted (refresh)"
+                           " — no second token created; reload the page for"
+                           " a fresh form"
+                )
             try:
-                agent_id, raw_token = agent_tokens.create(name)
+                agent_id, raw_token = agent_tokens.create(name or target)
             except OSError as exc:
                 # T-050: an unusable store (root-owned named volume etc.) is
                 # a cause flash on a 200 — not a 400/500 crash dump.
                 logger.exception("agent token create failed — store unusable")
                 return 200, _render_dashboard(error=_agents_store_flash(exc))
+            if nonce:
+                _LAST_CREATE_NONCE = nonce
             logger.info("agent token created: id=%s (never logged)", agent_id)
             return 200, _render_dashboard(
-                banner=(f"Agent token '{name}' created ({agent_id}) — "
+                banner=(f"Agent token '{name or target}' created ({agent_id}) — "
                         "copy the token below, it is shown only this once"),
                 agent_token=raw_token,
+                agent_target=target,
             )
         elif path == "/agents/revoke":
             agent_id = (form.get("agent_id") or [""])[0].strip()
@@ -1772,10 +1891,7 @@ class OnboardingHandler(BaseHTTPRequestHandler):
                 )
                 self._send(
                     200,
-                    _render_dashboard(
-                        banner=banner,
-                        bearer_override=os.environ.get("IOWAP_MCP_BEARER") or None,
-                    ),
+                    _render_dashboard(banner=banner),
                 )
                 return
             if result.get("configured"):

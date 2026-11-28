@@ -23,7 +23,8 @@ bearer: the supervisor loop reads ``~/.relay/mcp_bearer`` when
 ``IOWAP_MCP_BEARER`` is unset in the environment and (re)starts the
 process with that token. The dashboard therefore ALWAYS writes the bearer
 file BEFORE starting (or restarting) the process, so a running MCP always
-serves exactly the bearer shown in the dashboard snippets. The pid file
+serves exactly the current bearer (the dashboard renders it nowhere —
+T-057: clients configure themselves over agent tokens). The pid file
 ``~/.relay/mcp.pid`` marks the running process.
 
 Bearer generation mirrors the daemon's ``internal/provision`` (Go):
@@ -657,7 +658,10 @@ def reload_daemons() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# MCP bearer + supervisor
+# T-057: agents configure themselves over agent tokens (per-target
+# instructions in the show-once create render); the dashboard renders NO
+# bearer anywhere — a rotation only restarts the MCP process with the
+# new primary/operator token.
 # ---------------------------------------------------------------------------
 
 

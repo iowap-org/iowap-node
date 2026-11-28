@@ -20,8 +20,8 @@ full node dashboard in the relay-dashboard design family):
   ``McpSupervisor`` (pid file ``~/.relay/mcp.pid``); bearer rotation
   generates ``iw_mcp_``-prefixed tokens (crypto/rand parity with the
   daemon's internal/provision), writes ``~/.relay/mcp_bearer`` (0600)
-  and restarts a running MCP process. The SPEC §9 snippets re-render
-  with the NEW bearer.
+  and restarts a running MCP process. T-057: the bearer is NOT echoed —
+  no snippets anywhere, clients configure themselves over agent tokens.
 * The dashboard only ever writes: workspace ``bridge/providers.yaml``,
   node.yaml (bridge.allowlist/auto_publish) and ``~/.relay/mcp_bearer``.
 """
@@ -438,7 +438,10 @@ def test_get_root_configured_renders_dashboard(dash_env, monkeypatch):
         assert "http://r:8788" in resp.text     # relay url
         assert "script.cleanup" in resp.text    # capability table
         assert "host.docker.internal:7780" in resp.text  # bridge url
-        assert "hermes mcp add iowap" in resp.text       # snippets present
+        # T-057: no snippets, and the env primary bearer is not rendered
+        assert "hermes mcp add iowap" not in resp.text
+        assert "iw_mcp_envtoken" not in resp.text
+        assert "Clients konfigurieren sich über Agent-Tokens" in resp.text
         assert "/caps/create" in resp.text
     finally:
         onboarding.shutdown(srv)
@@ -554,7 +557,9 @@ def test_mcp_enable_disable_via_http(dash_env, monkeypatch):
         onboarding.shutdown(srv)
 
 
-def test_bearer_rotate_via_http_shows_new_bearer_in_snippets(dash_env, monkeypatch):
+def test_bearer_rotate_via_http_never_shows_the_bearer(dash_env, monkeypatch):
+    """T-057: the primary bearer is operator-only — a rotation restarts
+    the MCP process and is NOT echoed anywhere in the rendered page."""
     _configure(dash_env)
     monkeypatch.setenv("IOWAP_MCP_BEARER", "iw_mcp_oldtoken")
     fake = FakeSupervisor(running=True)
@@ -567,10 +572,14 @@ def test_bearer_rotate_via_http_shows_new_bearer_in_snippets(dash_env, monkeypat
         new_bearer = dashboard.mcp_bearer_path().read_text().strip()
         assert new_bearer.startswith("iw_mcp_")
         assert new_bearer != "iw_mcp_oldtoken"
-        # snippets re-render with the NEW bearer (claude/codex show it)
-        assert new_bearer in resp.text
-        # the old bearer is gone from the page
+        # T-057: NO bearer text in the response (clients use agent tokens;
+        # the primary bearer is operator access, not config material)
+        assert new_bearer not in resp.text
         assert "iw_mcp_oldtoken" not in resp.text
+        assert "mcpServers" not in resp.text
+        assert "hermes mcp add iowap" not in resp.text
+        # the banner still confirms the rotation
+        assert "New bearer generated" in resp.text
     finally:
         onboarding.shutdown(srv)
 

@@ -22,6 +22,7 @@ Contracts proven:
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import sys
 from pathlib import Path
@@ -329,14 +330,33 @@ def test_dashboard_agents_create_show_once_then_hidden(dash_env, monkeypatch) ->
         onboarding.shutdown(srv)
 
 
-def test_dashboard_agents_create_requires_name(dash_env, monkeypatch) -> None:
+def test_dashboard_agents_create_defaults_name_to_dropdown_target(
+    dash_env, monkeypatch
+) -> None:
+    """T-057: the name is optional — an empty name makes the agent adopt
+    the dropdown target value as its name (the form always posts the
+    target; a bare POST defaults to claude, the dropdown default)."""
     _configure(dash_env)
     _stub_render_side(monkeypatch)
     srv = onboarding.start_dashboard(port=0)
     try:
+        # dropdown posted, name empty → name := target
+        status, page = _post(srv, {"target": "codex", "name": ""}, "/agents/create")
+        assert status == 200
+        assert "codex" in agent_tokens.load_agents()[0]["name"]
+        assert "Agent token 'codex' created" in html.unescape(page)
+
+        # bare POST (no form fields — old curl/crafted requests): default
+        # target claude names the agent, it is NOT a validation failure
         status, page = _post(srv, {}, "/agents/create")
+        assert status == 200
+        assert any(a["name"] == "claude" for a in agent_tokens.load_agents())
+
+        # an explicit invalid target stays a loud 400
+        status, page = _post(srv, {"target": "bogus", "name": "x"}, "/agents/create")
         assert status == 400
-        assert "agent name is required" in page
+        assert "agent target unknown" in page
+        assert "claude, codex, hermes, pi, opencode, custom" in page
     finally:
         onboarding.shutdown(srv)
 

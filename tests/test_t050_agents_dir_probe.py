@@ -233,24 +233,30 @@ def test_agent_routes_flash_the_cause_instead_of_a_crash_dump(
 
 
 def test_mcp_section_points_agents_at_their_own_tokens(dash_env, monkeypatch) -> None:
-    """The rendered MCP card names the bearer as PRIMARY (operator), invites
-    agents to the Agent-Tokens section — and drops the old single-bearer
-    invitation; service controls/snippets stay exactly as they were."""
+    """T-050 companion + T-057: the rendered MCP card names the bearer as
+    PRIMARY (operator) and points clients at the Agent-Tokens section —
+    with NO snippets and NO bearer text in the render at all."""
     _configure(dash_env)
     _stub_render_side(monkeypatch)
     monkeypatch.setenv("IOWAP_MCP_BEARER", "iw_mcp_primary_operator_bearer")
 
     section = onboarding._mcp_section()
 
-    # the operator hint + snippets label are in
-    assert "primary (operator)" in section
+    # the operator hint card is in (T-057 wording)
     assert "Agent-Tokens" in section
-    assert "Primary bearer (operator) — config snippets:" in section
-    assert "Service status + primary (operator) access" in section
-    # the old single-bearer agent invitation is gone
-    assert "configure your agents (Hermes, Claude, Codex) against this" not in section
-    # behaviour unchanged: the same controls and snippet surfaces remain
+    assert "operator" in section
+    assert (
+        "Clients konfigurieren sich über Agent-Tokens" in section
+    )
+    assert "gehört nicht ins Config-Tracking" in section
+    # T-057: no bearer text, no snippet surfaces
+    assert "iw_mcp_primary_operator_bearer" not in section
+    assert "Primary bearer (operator) — config snippets:" not in section
+    assert "hermes mcp add iowap" not in section
+    assert "mcpServers" not in section
+    assert "[mcp_servers.iowap]" not in section
+    assert "curl -i -X POST" not in section
+    # behaviour unchanged: the same controls remain
     assert "action='/mcp/enable'" in section
     assert "action='/mcp/disable'" in section
     assert "action='/mcp/bearer/rotate'" in section
-    assert "iw_mcp_primary_operator_bearer" in section

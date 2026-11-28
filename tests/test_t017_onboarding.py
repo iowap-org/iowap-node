@@ -7,7 +7,7 @@ Contract:
   loopback-only on the host, mirroring the MCP port 7781).
 * ``GET /`` IS the page (no landing page / redirect — Ronny 2026-11-22):
   unconfigured → registration form (node name + relay URL), configured →
-  status + MCP-Bearer snippets. Title is self-explanatory
+  status dashboard. Title is self-explanatory
   ("IOWAP node setup") — it is the user's first contact point after the
   daemon bootstrap opens the browser.
 * The relay field is prefilled from in-process mDNS discovery
@@ -21,10 +21,10 @@ Contract:
 * POST is refused once the node is configured (status-only page after
   that). No SIGHUP is needed: the T-011 2s config poll picks the new
   files up on its own (integration-tested below).
-* MCP snippets: the four SPEC §9 formats (Hermes one-liner, Claude
-  mcpServers-JSON, Codex config.toml, curl probe) rendered from the
-  node's own ``IOWAP_MCP_BEARER`` env. Missing env → "Bearer not
-  provisioned" section instead of a crash.
+* MCP section (T-057): status + enable/disable + rotate — NO bearer or
+  config snippets anywhere; the hint card points clients at the
+  Agent-Tokens create flow (per-target instructions in the show-once
+  render).
 """
 
 from __future__ import annotations
@@ -168,7 +168,9 @@ def test_get_root_survives_mdns_failure(onb_env, monkeypatch):
         onboarding.shutdown(srv)
 
 
-def test_get_root_configured_shows_status_and_snippets(onb_env, monkeypatch):
+def test_get_root_configured_shows_status_and_no_bearer_snippets(onb_env, monkeypatch):
+    """T-057: the configured dashboard renders NO primary bearer / config
+    snippets anymore — clients configure themselves over agent tokens."""
     monkeypatch.setenv("IOWAP_MCP_BEARER", "iw_mcp_secret")
     srv = onboarding.start_if_blank(port=0)
     assert srv is not None
@@ -183,12 +185,21 @@ def test_get_root_configured_shows_status_and_snippets(onb_env, monkeypatch):
         resp = _get(srv)
         assert resp.status_code == 200
         assert "N1" in resp.text
-        assert "iw_mcp_secret" in resp.text
-        # all four SPEC §9 snippet formats (html-escaped in the page)
-        assert "hermes mcp add iowap" in resp.text
-        assert "mcpServers" in resp.text
-        assert "[mcp_servers.iowap]" in resp.text
-        assert "curl -i -X POST" in resp.text
+        # NO bearer text anywhere (T-057: not even in masked snippet form)
+        assert "iw_mcp_secret" not in resp.text
+        assert "hermes mcp add iowap" not in resp.text
+        assert "mcpServers" not in resp.text
+        assert "[mcp_servers.iowap]" not in resp.text
+        assert "curl -i -X POST" not in resp.text
+        # the hint card replaces the snippets
+        assert "Agent-Tokens" in resp.text
+        assert (
+            "Clients konfigurieren sich über Agent-Tokens" in resp.text
+        )
+        # status + rotation forms survive
+        assert "action='/mcp/enable'" in resp.text
+        assert "action='/mcp/disable'" in resp.text
+        assert "action='/mcp/bearer/rotate'" in resp.text
         # configured → the form is gone, POST is refused
         assert 'name="relay"' not in resp.text
         resp_post = _post(srv, {"name": "x", "relay": "http://192.0.2.60:8788"})
@@ -197,7 +208,9 @@ def test_get_root_configured_shows_status_and_snippets(onb_env, monkeypatch):
         onboarding.shutdown(srv)
 
 
-def test_get_root_configured_without_bearer_shows_provision_hint(onb_env, monkeypatch):
+def test_get_root_configured_without_bearer_shows_agent_token_hint(onb_env, monkeypatch):
+    """T-057: the old 'Bearer not provisioned' hint is gone — the MCP card
+    is bearer-agnostic (static hint card, agent tokens live below)."""
     srv = onboarding.start_if_blank(port=0)
     assert srv is not None
     node_utils.META_PATH.write_text(
@@ -208,7 +221,8 @@ def test_get_root_configured_without_bearer_shows_provision_hint(onb_env, monkey
     try:
         resp = _get(srv)
         assert resp.status_code == 200
-        assert "Bearer not provisioned" in resp.text
+        assert "Bearer not provisioned" not in resp.text
+        assert "operator" in resp.text
     finally:
         onboarding.shutdown(srv)
 
@@ -343,41 +357,77 @@ def test_start_if_blank_is_noop_when_configured(onb_env):
 
 
 # ---------------------------------------------------------------------------
-# Snippet builder (SPEC §9)
+# Snippet builder (T-057 — SPEC §9 shapes, parametrisiert per agent token)
 # ---------------------------------------------------------------------------
 
 
-def test_mcp_snippets_exact_formats():
-    snips = onboarding.mcp_snippets("iw_mcp_secret", mcp_port=7781)
-    assert snips["hermes"] == (
+def test_agent_snippets_exact_formats():
+    """T-057: the per-AGENT target templates (the old primary-bearer
+    mcp_snippets are gone — the MCP section renders no snippets)."""
+    snips = {
+        target: onboarding.agent_snippets("iw_agt_secret", target, mcp_port=7781)
+        for target in onboarding.AGENT_TARGETS
+    }
+
+    # hermes: one-liner with the REAL agent token (show-once) + reload hint
+    assert snips["hermes"].startswith(
         'hermes mcp add iowap --url http://127.0.0.1:7781/mcp '
-        '--header "Authorization: Bearer iw_mcp_secret"'
+        '--header "Authorization: Bearer iw_agt_secret"'
     )
+    assert "/reload-mcp" in snips["hermes"]
+
     claude = json.loads(snips["claude"])
     assert claude == {
         "mcpServers": {
             "iowap": {
                 "type": "http",
                 "url": "http://127.0.0.1:7781/mcp",
-                "headers": {"Authorization": "Bearer iw_mcp_secret"},
+                "headers": {"Authorization": "Bearer iw_agt_secret"},
             }
         }
     }
+
     assert snips["codex"] == (
         '[mcp_servers.iowap]\n'
         'url = "http://127.0.0.1:7781/mcp"\n'
-        'http_headers = { "Authorization" = "Bearer iw_mcp_secret" }'
+        'http_headers = { "Authorization" = "Bearer iw_agt_secret" }'
     )
-    # T-016f: the probe is the two-step MCP handshake (initialize -> session
-    # id -> further calls with Mcp-Session-Id); a single-shot curl answered
-    # -32600 "Missing session ID" and looked like a server bug.
-    assert "Mcp-Session-Id: <ID aus Schritt 1>" in snips["curl"]
-    assert '"method":"initialize"' in snips["curl"]
-    assert '"method":"tools/list"' in snips["curl"]
-    assert "Bearer iw_mcp_secret" in snips["curl"]
+
+    # opencode: V2 schema mcp.servers.<name>, type remote, oauth off
+    opencode = json.loads(snips["opencode"])
+    server = opencode["mcp"]["servers"]["iowap"]
+    assert server == {
+        "type": "remote",
+        "url": "http://127.0.0.1:7781/mcp",
+        "oauth": False,
+        "headers": {"Authorization": "Bearer iw_agt_secret"},
+    }
+    assert opencode["$schema"] == "https://opencode.ai/config.json"
+
+    # pi + custom: endpoint + header + the T-016f two-step probe (token inside)
+    for target in ("pi", "custom"):
+        text = snips[target]
+        assert "http://127.0.0.1:7781/mcp" in text
+        assert "Authorization: Bearer iw_agt_secret" in text
+        # T-016f: the probe is the two-step MCP handshake (initialize -> session
+        # id -> further calls with Mcp-Session-Id); a single-shot curl answered
+        # "-32600 Missing session ID" and looked like a server bug.
+        assert "Mcp-Session-Id: <ID aus Schritt 1>" in text
+        assert '"method":"initialize"' in text
+        assert '"method":"tools/list"' in text
+
+    # the builder rejects anything outside the dropdown set
+    with pytest.raises(ValueError):
+        onboarding.agent_snippets("x", "bogus")
+
+    # the T-016f probe stays a two-step handshake — never a plain single curl
+    probe_token = onboarding._mcp_probe_snippet(
+        "http://127.0.0.1:7781/mcp", "iw_agt_secret"
+    )
+    assert probe_token.count("curl ") == 2
 
 
-def test_mcp_snippets_port_env_override(onb_env, monkeypatch):
+def test_agent_snippets_port_env_override(onb_env, monkeypatch):
     monkeypatch.setenv("IOWAP_MCP_PORT", "7999")
-    snips = onboarding.mcp_snippets("b")
-    assert "http://127.0.0.1:7999/mcp" in snips["hermes"]
+    text = onboarding.agent_snippets("b", "claude")
+    assert "http://127.0.0.1:7999/mcp" in text
