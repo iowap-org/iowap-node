@@ -286,6 +286,7 @@ _FIELD_FLAGS: tuple[tuple[str, str], ...] = (
     ("max-parallel", "max_parallel"),
     ("cost", "cost"),
     ("artifacts-glob", "artifacts_glob"),
+    ("workspace", "workspace"),
     ("version", "version"),
     ("method", "method"),
     ("url-template", "url_template"),

@@ -182,6 +182,26 @@ def _validate_provider_fields(fields: dict[str, Any]) -> tuple[dict[str, Any] | 
         if not argv:
             return None, "command could not be parsed into an argv list"
         entry["command"] = argv
+        # T-054 (Zusatz 5, Ronny 28.11): script capabilities must RUN in
+        # the bridge workspace subdir. The upload flow stores scripts under
+        # <workspace>/bridge/scripts/ while the daemon execs process
+        # commands with cwd = workspaceDir (the workspace ROOT, process.go
+        # cmd.Dir) — so a command addressing scripts\…/scripts… without a
+        # scoped workspace would look in the wrong directory (Ronny's
+        # systeminfo CWD-mismatch). Every create/edit that references the
+        # scripts dir automatically carries workspace: bridge, UNLESS the
+        # caller supplies an explicit workspace (both paths rebuild the
+        # entry here, so an existing entry heals on the next edit).
+        raw_workspace = (fields.get("workspace") or "").strip()
+        if raw_workspace:
+            if not _safe_rel_workspace(raw_workspace):
+                return None, (
+                    f"invalid workspace {raw_workspace!r} — must be a safe "
+                    "workspace-relative path (e.g. bridge)"
+                )
+            entry["workspace"] = raw_workspace
+        elif _references_scripts_dir(argv):
+            entry["workspace"] = "bridge"
         glob = (fields.get("artifacts_glob") or "").strip()
         if glob:
             entry["artifacts_glob"] = glob
@@ -211,6 +231,41 @@ def _validate_provider_fields(fields: dict[str, Any]) -> tuple[dict[str, Any] | 
     if health:
         entry["health_url"] = health
     return entry, ""
+
+
+def _references_scripts_dir(argv: list[str]) -> bool:
+    """One command element addresses ``scripts\\…``/``scripts/…`` (T-054/5).
+
+    Backslashes are Windows forms (the upload argv templates use them);
+    the reference must start at the element start or follow a separator,
+    so ``myscripts/run.py`` is NOT a scripts-dir reference while
+    ``scripts\\tool.py``, ``scripts/tool.py`` and ``sub\\scripts\\tool.py``
+    are.
+    """
+    pattern = re.compile(r"(^|/)scripts/")
+    for el in argv:
+        if not isinstance(el, str):
+            continue
+        if pattern.search(el.replace("\\", "/")):
+            return True
+    return False
+
+
+def _safe_rel_workspace(value: str) -> bool:
+    """``True`` for a safe workspace-relative directory (T-054/5).
+
+    Mirrors the Go side's provider.SanitizeRelPath semantics the daemon
+    enforces on entry load: no traversal, no absolute/Windows forms, only
+    safe single-segment names per path element — the daemon REFUSES to
+    start on an unsafe entry, so this must never round-trip garbage.
+    """
+    v = (value or "").strip()
+    if not v or "\\" in v or ":" in v or v.startswith("/"):
+        return False
+    segments = v.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return False
+    return all(re.fullmatch(r"[A-Za-z0-9._-]+", seg) for seg in segments)
 
 
 def _parse_capacity(value: Any, *, default: int, minimum: int) -> tuple[int, str]:

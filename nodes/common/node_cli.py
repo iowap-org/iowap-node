@@ -318,6 +318,10 @@ def _add_capability_field_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cost", default=None, help="Admission points (≥0, default 1).")
     parser.add_argument("--artifacts-glob", default=None, help="Glob of artifacts the run may emit.")
     parser.add_argument(
+        "--workspace", default=None,
+        help="Workspace-relative subdir the exec runs in (default: auto 'bridge' for scripts/… commands, T-054).",
+    )
+    parser.add_argument(
         "--version", default=None, help="Entry version X.Y.Z (default 1.0.0; update auto-bumps unless set)."
     )
     parser.add_argument("--url-template", default=None, help="http type: URL template (exec mapping).")

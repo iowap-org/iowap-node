@@ -676,6 +676,7 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
         else ""
     )
     v_glob = _esc(vals.get("artifacts_glob") or "")
+    v_workspace = _esc(vals.get("workspace") or "")
     v_health = _esc(vals.get("health_url") or "")
     current_method = str(exec_block.get("method") or "").upper()
     method_options = "".join(
@@ -713,6 +714,8 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
              placeholder="python C:/scripts/cleanup.py --target {{{{target}}}}"></div>
     <div><label>Artifacts glob (workspace-relative, optional)</label>
       <input name='artifacts_glob' class='mono' value='{v_glob}' placeholder='out/*.png'></div>
+    <div><label>Workspace subdir (optional, e.g. bridge)</label>
+      <input name='workspace' class='mono' value='{v_workspace}' placeholder='bridge'></div>
   </div>
   <p class='note' style='margin-top:.5rem'>
     <input type='file' id='cap_script' accept='{_esc(",".join(dashboard.SCRIPT_EXTENSIONS))}'
@@ -723,8 +726,10 @@ def _capability_form(entry: dict[str, Any] | None) -> str:
     Datei-Upload nach <code>&lt;workspace&gt;/bridge/scripts/</code> (max.
     {_esc(dashboard.MAX_SCRIPT_BYTES // (1024 * 1024))} MB; .bat .cmd .ps1 .py .sh .exe).
     Name + Command werden automatisch vorbelegt und bleiben editierbar —
-    der Daemon f&uuml;hrt Prozesse mit cwd = Workspace aus, relative
-    <code>scripts/...</code>-Pfade funktionieren.
+    Script-Capabilities laufen im <code>bridge</code>-Workspace-Subdir, so
+    dass relative <code>scripts/...</code>-Pfade aufgel&ouml;st werden
+    (workspace: <code>bridge</code> wird automatisch gesetzt, solange nicht
+    explizit anders vergeben).
   </p>
   <script>
   (function () {{
