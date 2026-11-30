@@ -50,7 +50,7 @@ import httpx
 import yaml
 
 from nodes.common import artifact_hydration
-from nodes.common import dashboard, node_config
+from nodes.common import capability_store, node_config
 
 log = logging.getLogger("bridge")
 
@@ -541,7 +541,7 @@ def bridge_spec_for(name: str) -> dict[str, Any] | None:
     if not name:
         return None
     try:
-        entries = dashboard.load_providers()
+        entries = capability_store.load_providers()
     except Exception as exc:  # noqa: BLE001 — a broken store must not wedge the exec
         log.warning("bridge spec lookup failed for %s: %s", name, exc)
         return None

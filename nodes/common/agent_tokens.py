@@ -2,7 +2,7 @@
 
 The universal node's HTTP MCP endpoint (``iowap-node-mcp``, T-037) serves
 agents that used to share one operator Bearer (``IOWAP_MCP_BEARER``). T-035
-makes the node own per-agent tokens: the dashboard (HTTP, onboarding.py)
+makes the node own per-agent tokens: the dashboard UI (HTTP — universal-node flavour, T-058)
 mints them show-once, and the MCP process enforces them multi-bearer
 (DEC 2026-11-25, "Node-owned Enforcement" — enforcement point is the
 Node-MCP-layer, the relay is untouched).

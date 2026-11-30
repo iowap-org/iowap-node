@@ -16,7 +16,7 @@ parser-registration time in the facade.
 
 T-042: the ``create``/``update``/``delete``/``script-upload`` subcommands
 manage the WORKSPACE capability store (``<workspace>/bridge/providers.yaml``)
-and wrap the dashboard write functions verbatim — ``dashboard.create_provider``
+and wrap the dashboard write functions verbatim — ``capability_store.create_provider``
 / ``update_provider`` / ``delete_provider`` / ``save_script`` — so every
 validation rule (write-nothing-on-error, duplicate "delete it first",
 name regex, version shape, auto-bump) is the dashboard's rule, not a copy.
@@ -316,7 +316,7 @@ def _field_args(args) -> dict[str, Any]:
 def _entry_summary(name: str) -> dict[str, Any]:
     """One workspace entry + its publish state for the success report."""
     from nodes.common import bridge as _bridge
-    from nodes.common import dashboard as _dash
+    from nodes.common import capability_store as _dash
 
     entry = _dash.find_provider(name) or {}
     published = _dash.is_published(name, _bridge.load_bridge_config())
@@ -341,7 +341,7 @@ def _publish_chain(args, name: str, summary: dict[str, Any]) -> dict[str, Any] |
     allowlist toggle fails AFTER the entry write (the entry stays — the
     caller reports both, exit 1), or None when nothing failed / no flag.
     """
-    from nodes.common import dashboard as _dash
+    from nodes.common import capability_store as _dash
 
     if not getattr(args, "publish", False):
         return None
@@ -370,7 +370,7 @@ def _merge_command_and_args(fields: dict[str, Any]) -> str | None:
 
 def _cmd_capabilities_create(args) -> int:
     """T-042: create one workspace capability (dashboard create_provider wrap)."""
-    from nodes.common import dashboard as _dash
+    from nodes.common import capability_store as _dash
 
     _setup_logging(args.log_level)
     fields = _field_args(args)
@@ -423,7 +423,7 @@ def _cmd_capabilities_update(args) -> int:
     only, NO version bump); a full field edit keeps the update contract
     (every edit bumps unless an explicit differing version is passed).
     """
-    from nodes.common import dashboard as _dash
+    from nodes.common import capability_store as _dash
 
     _setup_logging(args.log_level)
     name = (args.name or "").strip()
@@ -477,7 +477,7 @@ def _cmd_capabilities_update(args) -> int:
 
 def _cmd_capabilities_delete(args) -> int:
     """T-042: remove one workspace capability (dashboard delete_provider wrap)."""
-    from nodes.common import dashboard as _dash
+    from nodes.common import capability_store as _dash
 
     _setup_logging(args.log_level)
     name = (args.name or "").strip()
@@ -504,7 +504,7 @@ def _cmd_capabilities_script_upload(args) -> int:
     workspace-relative stored path, the slugified capability-name default
     and the extension-aware default argv template per extension.
     """
-    from nodes.common import dashboard as _dash
+    from nodes.common import capability_store as _dash
 
     _setup_logging(args.log_level)
     name = (args.name or "").strip()

@@ -41,11 +41,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nodes.common import (
     active_profile,
     bridge,
-    dashboard,
+    capability_store,
     node_config,
     node_daemon,
     node_utils,
-    onboarding,
     poll_daemon,
     relay_client,
 )
@@ -110,7 +109,7 @@ def t045_env(tmp_path, monkeypatch):
 
 def _seed_providers(*names: str) -> None:
     for name in names:
-        ok, msg = dashboard.create_provider(
+        ok, msg = capability_store.create_provider(
             {"name": name, "type": "process", "command": f"run {name}"}
         )
         assert ok, msg
@@ -200,10 +199,10 @@ def test_gate_trace_layering(tmp_path, t045_env, monkeypatch):
     #     rides the heartbeat (available=True), the merged dict still
     #     never rides it. The compose source is the workspace store —
     #     seed the operator's entry first.
-    assert dashboard.create_provider(
+    assert capability_store.create_provider(
         {"name": "comfy.generate", "type": "http", "url_template": "http://x/generate"}
     )[0]
-    assert dashboard.set_capability_published("comfy.generate", True)[0]
+    assert capability_store.set_capability_published("comfy.generate", True)[0]
     payload = client._build_heartbeat_payload(node_config.load_active_profile(), {})
     names = [e["name"] for e in payload["capabilities"]]
     assert "host.comfy.generate" in names
@@ -250,7 +249,7 @@ def test_migration_on_write_path_seeds_then_unpublish_stays_removed(t045_env):
     on a blanket config is a REAL remove, never re-seeded."""
     node_config.ACTIVE_PATH.write_text(BRIDGE_YAML_AUTO_ON)
     _seed_providers("a.cap", "b.cap")
-    ok, _ = dashboard.set_capability_published("a.cap", False, recompile=False)
+    ok, _ = capability_store.set_capability_published("a.cap", False, recompile=False)
     assert ok
     doc = yaml.safe_load(node_config.ACTIVE_PATH.read_text())
     assert doc["bridge"]["auto_publish"] is False
@@ -288,7 +287,7 @@ def test_all_create_paths_leave_allowlist_and_state_unpublished(t045_env):
     _seed_providers("a.cap")
 
     # dashboard create
-    ok, _ = dashboard.create_provider({"name": "new.cap", "type": "process", "command": "x"})
+    ok, _ = capability_store.create_provider({"name": "new.cap", "type": "process", "command": "x"})
     assert ok
     assert _allowlist() == []
 
@@ -309,7 +308,7 @@ def test_all_create_paths_leave_allowlist_and_state_unpublished(t045_env):
     assert "host.new.cap" not in names
     assert "host.cli.cap" not in names
     assert "host.a.cap" not in names  # a.cap exists but is NOT allowlisted
-    assert dashboard.is_published("new.cap", bridge.load_bridge_config()) is False
+    assert capability_store.is_published("new.cap", bridge.load_bridge_config()) is False
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +369,7 @@ def test_recompose_other_blocks_survive_byte_equal(t045_env):
 
     # now publish a.cap: every NON-capability block keeps its dump shape,
     # capabilities gains exactly the baked entry
-    ok, _ = dashboard.set_capability_published("a.cap", True)
+    ok, _ = capability_store.set_capability_published("a.cap", True)
     assert ok
     after_text = node_config.ACTIVE_PATH.read_text()
     doc_after = yaml.safe_load(after_text)
@@ -504,13 +503,13 @@ def test_store_mutations_each_recompose(t045_env, monkeypatch):
     # resolves the attribute at call time → the patch applies)
     _seed_providers("a.cap")
     assert len(calls) == 1
-    ok, _ = dashboard.update_provider(
+    ok, _ = capability_store.update_provider(
         "a.cap", {"name": "a.cap", "type": "process", "command": "run a.cap", "summary": "edited"}
     )
     assert ok and len(calls) == 2
-    ok, _ = dashboard.delete_provider("a.cap")
+    ok, _ = capability_store.delete_provider("a.cap")
     assert ok and len(calls) == 3
-    ok, _ = dashboard.set_capability_published("x", True)  # even for unknown names
+    ok, _ = capability_store.set_capability_published("x", True)  # even for unknown names
     assert ok and len(calls) == 4
 
 
@@ -522,7 +521,7 @@ def test_set_capability_published_recompile_kwarg(t045_env, monkeypatch):
         "recompile_active_profile",
         lambda **kwargs: calls.append("recompile") or (True, "n"),
     )
-    ok, _ = dashboard.set_capability_published("a.cap", True, recompile=False)
+    ok, _ = capability_store.set_capability_published("a.cap", True, recompile=False)
     assert ok
     assert _allowlist() == ["a.cap"]
     assert calls == []  # batch mode: no per-cap recompile
@@ -558,124 +557,3 @@ def test_cli_wraps_recompose_via_store(t045_env):
     assert "host.cli.cap" not in names
 
 
-# ---------------------------------------------------------------------------
-# Dashboard checkbox-batch UX (1c)
-# ---------------------------------------------------------------------------
-
-
-def test_render_checkboxes_match_actual_state(t045_env, monkeypatch):
-    import tests.test_t021_dashboard as t021
-
-    t021._configure(t045_env)
-    node_config.ACTIVE_PATH.write_text(BRIDGE_YAML + LOCAL_CAPS)
-    _seed_providers("a.cap", "b.cap")
-    assert dashboard.set_capability_published("a.cap", True)[0]
-    srv = t021._start_server(t045_env, monkeypatch)
-    try:
-        resp = t021._get(srv, "/")
-        html = resp.text
-        # Ist → checked: a.cap checked, b.cap unchecked
-        assert "value='a.cap' form='caps-publish-form' checked>" in html
-        assert "value='b.cap' form='caps-publish-form'>" in html
-        # the batch form + button
-        assert "action='/caps/update-publish'" in html
-        assert ">Update Capabilities</button>" in html
-        # the per-row instant toggles are GONE
-        assert "action='/caps/publish'" not in html
-        assert "action='/caps/unpublish'" not in html
-    finally:
-        onboarding.shutdown(srv)
-
-
-def test_batch_update_publish_diff_and_counter(t045_env, monkeypatch):
-    import tests.test_t021_dashboard as t021
-
-    t021._configure(t045_env)
-    node_config.ACTIVE_PATH.write_text(BRIDGE_YAML + LOCAL_CAPS)
-    _seed_providers("a.cap", "b.cap", "c.cap")
-    assert dashboard.set_capability_published("a.cap", True)[0]
-    srv = t021._start_server(t045_env, monkeypatch)
-    try:
-        resp = _post_form(srv, {"caps": ["a.cap", "b.cap"]}, "/caps/update-publish")
-        assert resp.status_code == 200
-        assert (
-            "published: 1, unpublished: 0, unchanged: 1" in resp.text
-        )
-        assert _allowlist() == ["a.cap", "b.cap"]
-        # EINMAL recompile für den Batch → the recomposed profile carries
-        # both (allowlist state == wire state in one write)
-        doc = yaml.safe_load(node_config.ACTIVE_PATH.read_text())
-        bridged = [c["name"] for c in doc["capabilities"] if c.get("bridge")]
-        assert bridged == ["host.a.cap", "host.b.cap"]
-    finally:
-        onboarding.shutdown(srv)
-
-
-def test_batch_update_publish_unpublishes_removed_and_recompiles_once(
-    t045_env, monkeypatch
-):
-    import tests.test_t021_dashboard as t021
-
-    t021._configure(t045_env)
-    node_config.ACTIVE_PATH.write_text(BRIDGE_YAML + LOCAL_CAPS)
-    _seed_providers("a.cap", "c.cap")
-    assert dashboard.set_capability_published("a.cap", True)[0]
-    calls: list[str] = []
-    real = active_profile.recompile_active_profile
-
-    def counting(**kwargs):
-        calls.append("recompile")
-        return real(**kwargs)
-
-    monkeypatch.setattr(active_profile, "recompile_active_profile", counting)
-    srv = t021._start_server(t045_env, monkeypatch)
-    try:
-        # checked = c only → a pulled back, c newly published
-        resp = _post_form(srv, {"caps": ["c.cap"]}, "/caps/update-publish")
-        assert resp.status_code == 200
-        assert "published: 1, unpublished: 1, unchanged: 0" in resp.text
-        assert _allowlist() == ["c.cap"]
-        doc = yaml.safe_load(node_config.ACTIVE_PATH.read_text())
-        bridged = [c["name"] for c in doc["capabilities"] if c.get("bridge")]
-        assert bridged == ["host.c.cap"]
-        # the two toggles ran WITHOUT recompiles; ONE recompose total
-        assert calls == ["recompile"]
-    finally:
-        onboarding.shutdown(srv)
-
-
-def test_batch_ignores_unknown_names(t045_env, monkeypatch):
-    import tests.test_t021_dashboard as t021
-
-    t021._configure(t045_env)
-    node_config.ACTIVE_PATH.write_text(BRIDGE_YAML + LOCAL_CAPS)
-    _seed_providers("a.cap")
-    assert dashboard.set_capability_published("a.cap", True)[0]
-    srv = t021._start_server(t045_env, monkeypatch)
-    try:
-        resp = _post_form(srv, {"caps": ["ghost.cap", "a.cap"]}, "/caps/update-publish")
-        assert resp.status_code == 200
-        assert "published: 0, unpublished: 0, unchanged: 1" in resp.text
-        assert _allowlist() == ["a.cap"]  # the checked cap was already published
-        # a no-delta batch still recomposes (+ SIGHUP) — deterministic
-        assert "Update Capabilities saved —" in resp.text
-        assert "recompiled active profile" in resp.text
-    finally:
-        onboarding.shutdown(srv)
-
-
-def test_broadcast_routes_replaced(t045_env, monkeypatch):
-    assert "/caps/update-publish" in onboarding._DASHBOARD_POST_ROUTES
-    assert "/caps/publish" not in onboarding._DASHBOARD_POST_ROUTES
-    assert "/caps/unpublish" not in onboarding._DASHBOARD_POST_ROUTES
-    import tests.test_t021_dashboard as t021
-
-    t021._configure(t045_env)
-    node_config.ACTIVE_PATH.write_text(BRIDGE_YAML + LOCAL_CAPS)
-    _seed_providers("a.cap")
-    srv = t021._start_server(t045_env, monkeypatch)
-    try:
-        resp = t021._post(srv, {"name": "a.cap"}, "/caps/publish")
-        assert resp.status_code == 404  # the route is gone (unknown dashboard route)
-    finally:
-        onboarding.shutdown(srv)

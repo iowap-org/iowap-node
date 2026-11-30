@@ -2,16 +2,16 @@
 
 The subcommands wrap the dashboard store functions verbatim:
 
-* ``capabilities create`` → ``dashboard.create_provider`` — identical
+* ``capabilities create`` → ``capability_store.create_provider`` — identical
   validation (write-nothing-on-error, duplicate "delete it first"), the
   ``--publish`` chain additionally toggles the bridge allowlist via
-  ``dashboard.set_capability_published`` after a successful create;
-* ``capabilities update`` → ``dashboard.update_provider`` — name immutable,
+  ``capability_store.set_capability_published`` after a successful create;
+* ``capabilities update`` → ``capability_store.update_provider`` — name immutable,
   every edit auto-bumps (explicit differing ``--version`` wins); a
   field-less ``--publish``/``--unpublish`` invocation is the pure allowlist
   toggle (dashboard /caps/publish semantics, NO version bump);
-* ``capabilities delete`` → ``dashboard.delete_provider``;
-* ``capabilities script-upload`` → ``dashboard.save_script`` (+ slug +
+* ``capabilities delete`` → ``capability_store.delete_provider``;
+* ``capabilities script-upload`` → ``capability_store.save_script`` (+ slug +
   extension-aware default argv) via ``--file`` or ``--stdin --name``.
 
 Errors go to stderr with exit 1; ``--json`` keeps stdout machine-readable
@@ -32,7 +32,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from nodes.common import dashboard, node_cli, node_config, node_utils
+from nodes.common import capability_store, node_cli, node_config, node_utils
 from nodes.common.cli import cli_capabilities
 from nodes.common.node_cli import build_parser
 
@@ -68,7 +68,7 @@ def _args(**overrides) -> argparse.Namespace:
 
 
 def _providers(dash_env) -> list[dict]:
-    path = dashboard.providers_path()
+    path = capability_store.providers_path()
     if not path.exists():
         return []
     return yaml.safe_load(path.read_text())["providers"]
@@ -118,11 +118,11 @@ def test_create_json_output_is_machine_readable(dash_env, capsys):
 
 def test_create_duplicate_fails_without_writing(dash_env, capsys):
     dash_env  # fixture
-    ok, msg = dashboard.create_provider(
+    ok, msg = capability_store.create_provider(
         {"name": "dup.cap", "type": "process", "command": "run x"}
     )
     assert ok, msg
-    before = dashboard.providers_path().read_text()
+    before = capability_store.providers_path().read_text()
     rc = cli_capabilities._cmd_capabilities_create(
         _args(name="dup.cap", type="process", command="run y")
     )
@@ -130,7 +130,7 @@ def test_create_duplicate_fails_without_writing(dash_env, capsys):
     assert rc == 1
     captured = capsys.readouterr()
     assert "delete it first" in captured.err
-    assert dashboard.providers_path().read_text() == before  # nothing written
+    assert capability_store.providers_path().read_text() == before  # nothing written
 
 
 def test_create_garbage_field_fails_and_writes_nothing(dash_env, capsys):
@@ -140,7 +140,7 @@ def test_create_garbage_field_fails_and_writes_nothing(dash_env, capsys):
     assert rc == 1
     captured = capsys.readouterr()
     assert "cost" in captured.err
-    assert dashboard.providers_path().exists() is False  # write-nothing-on-error
+    assert capability_store.providers_path().exists() is False  # write-nothing-on-error
 
 
 def test_create_invalid_type_uses_store_validation_message(dash_env, capsys):
@@ -149,7 +149,7 @@ def test_create_invalid_type_uses_store_validation_message(dash_env, capsys):
 
     assert rc == 1
     assert "invalid type 'websocket'" in capsys.readouterr().err
-    assert dashboard.providers_path().exists() is False
+    assert capability_store.providers_path().exists() is False
 
 
 def test_create_publish_chain_toggles_allowlist(dash_env, capsys):
@@ -203,7 +203,7 @@ def test_create_script_upload_bad_extension_fails_clean(dash_env, tmp_path, caps
 
     assert rc == 1
     assert "not allowed" in capsys.readouterr().err
-    assert dashboard.providers_path().exists() is False
+    assert capability_store.providers_path().exists() is False
 
 
 def test_create_missing_script_file_fails(dash_env, capsys):
@@ -219,7 +219,7 @@ def test_create_missing_script_file_fails(dash_env, capsys):
 
 def _seed(dash_env, name: str = "a.cap", **extra) -> None:
     fields = {"name": name, "type": "process", "command": "run x", **extra}
-    ok, msg = dashboard.create_provider(fields)
+    ok, msg = capability_store.create_provider(fields)
     assert ok, msg
 
 
@@ -276,14 +276,14 @@ def test_update_explicit_version_override_wins(dash_env, capsys):
 def test_update_garbage_field_fails_and_file_is_untouched(dash_env, capsys):
     dash_env  # fixture
     _seed(dash_env)
-    before = dashboard.providers_path().read_text()
+    before = capability_store.providers_path().read_text()
     rc = cli_capabilities._cmd_capabilities_update(
         _args(name="a.cap", type="process", command="run x", max_parallel="zero")
     )
 
     assert rc == 1
     assert "max_parallel" in capsys.readouterr().err
-    assert dashboard.providers_path().read_text() == before
+    assert capability_store.providers_path().read_text() == before
 
 
 def test_update_publish_with_fields_bumps_and_publishes(dash_env, capsys):
@@ -318,7 +318,7 @@ def test_update_publish_only_toggles_allowlist_without_bump(dash_env, capsys):
 def test_update_unpublish_only_removes_from_allowlist(dash_env, capsys):
     dash_env  # fixture
     _seed(dash_env)
-    assert dashboard.set_capability_published("a.cap", True)[0]
+    assert capability_store.set_capability_published("a.cap", True)[0]
     rc = cli_capabilities._cmd_capabilities_update(
         _args(name="a.cap", unpublish=True, json=True)
     )
@@ -461,7 +461,7 @@ def test_script_upload_bad_extension_fails(dash_env, tmp_path, capsys):
 
 
 def test_script_upload_size_cap_fails(dash_env, capsys, monkeypatch):
-    monkeypatch.setattr(dashboard, "MAX_SCRIPT_BYTES", 8)
+    monkeypatch.setattr(capability_store, "MAX_SCRIPT_BYTES", 8)
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"123456789")))
     rc = cli_capabilities._cmd_capabilities_script_upload(_args(stdin=True, name="big.sh"))
 

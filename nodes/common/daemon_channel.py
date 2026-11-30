@@ -140,7 +140,7 @@ def _adopt(
     # its blanket publish state conserved (auto_publish off, allowlist
     # seeded, active profile recomposed ONCE).
     from nodes.common import bridge as _bridge
-    from nodes.common import dashboard as _dash
+    from nodes.common import capability_store as _dash
 
     migrated = _bridge.migrate_manual_publish_block(
         block,
@@ -195,7 +195,7 @@ def apply_daemon_json(
 
 
 def _reload_daemons() -> None:
-    """SIGHUP the daemon pid files (existing reload path, as dashboard.py)."""
+    """SIGHUP the daemon pid files (existing reload path, as capability_store.py)."""
     notified = node_utils.sighup_pid_files(
         [node_utils.BASE_DIR / "node-daemon.pid", node_utils.BASE_DIR / "node-cli.pid"]
     )

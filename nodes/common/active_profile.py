@@ -8,7 +8,7 @@ exactly the published view:
 
 * the operator's local entries ride along untouched;
 * every provider entry that IS published (the
-  :func:`dashboard.is_published` view: allowlist membership, or the
+  :func:`capability_store.is_published` view: allowlist membership, or the
   legacy ``auto_publish``-on-empty-allowlist state) is baked as a
   routing-complete ``host.*`` capability entry;
 * nothing else in the file moves (load → mutate capabilities → dump,
@@ -46,7 +46,7 @@ from typing import Any, Callable
 import yaml
 
 from nodes.common import bridge as bridge_mod
-from nodes.common import dashboard, node_config, node_utils
+from nodes.common import capability_store, node_config, node_utils
 
 log = logging.getLogger("active-profile")
 
@@ -407,7 +407,7 @@ def recompile_active_profile(
     local_names: set[Any] = {c.get("name") for c in locals_} if locals_ is not None else set()
 
     bridge_cfg = bridge_mod.load_bridge_config()
-    providers = [entry for entry in dashboard.load_providers(providers_path) if isinstance(entry, dict)]
+    providers = [entry for entry in capability_store.load_providers(providers_path) if isinstance(entry, dict)]
 
     composed: list[dict[str, Any]] = []
     skipped: list[str] = []
@@ -422,7 +422,7 @@ def recompile_active_profile(
             # auto_publish-on-empty-allowlist state). For a bridged node
             # this IS the allowlist — the checkbox render and the compose
             # share one definition of "published".
-            if not dashboard.is_published(name, bridge_cfg):
+            if not capability_store.is_published(name, bridge_cfg):
                 continue
             cap = _composed_bridge_cap(entry)
             if cap["name"] in local_names:

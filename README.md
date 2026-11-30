@@ -6,6 +6,14 @@
 
 The node framework provides everything you need to register, heartbeat, claim tasks, and run handlers. Nodes are the workers — they advertise what they can do and execute tasks when matched.
 
+> **T-058 dashboard ownership split:** the node dashboard / onboarding UI
+> (port 7783) is **universal-node flavour property** since node 2.3.75 —
+> this wheel is **headless** (daemon + CLI + handlers); plain nodes manage
+> capabilities via `iowap-cli`. The dashboard sections further down describe
+> the UI as served by the universal-node image
+> ([iowap-universal-node](https://github.com/iowap-org/iowap-universal-node),
+> `iowap.node_ui` entry point), not by a plain wheel install.
+
 ## Quick Start (Linux)
 
 **One-liner** — installs the Python package **from PyPI** into a dedicated

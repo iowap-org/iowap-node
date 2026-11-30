@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nodes.common import dashboard
+from nodes.common import capability_store
 
 
 @pytest.fixture(autouse=True)
@@ -28,9 +28,9 @@ def _clean_spawn_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture()
-def sup(tmp_path: Path) -> dashboard.McpSupervisor:
+def sup(tmp_path: Path) -> capability_store.McpSupervisor:
     """Supervisor WITHOUT an explicit command — exercises the resolver."""
-    return dashboard.McpSupervisor(
+    return capability_store.McpSupervisor(
         port=7781,
         pid_path=tmp_path / "mcp.pid",
         bearer_path=tmp_path / "mcp_bearer",
@@ -61,7 +61,7 @@ def test_resolver_prefers_node_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
     # (a) universal image: iowap-node-mcp wins even when the legacy
     # script is ALSO resolvable, and the server flags stay identical.
     monkeypatch.setattr(
-        dashboard.shutil,
+        capability_store.shutil,
         "which",
         _which(
             {
@@ -70,7 +70,7 @@ def test_resolver_prefers_node_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
             }
         ),
     )
-    argv = dashboard.resolve_mcp_spawn(7781)
+    argv = capability_store.resolve_mcp_spawn(7781)
     assert argv[0] == "/usr/local/bin/iowap-node-mcp"
     assert argv[1:] == ["--http", "--host", "0.0.0.0", "--port", "7781"]
 
@@ -79,18 +79,18 @@ def test_resolver_falls_back_to_legacy_mcp(monkeypatch: pytest.MonkeyPatch) -> N
     # (b) classic/legacy images: no iowap-node-mcp → iowap-mcp with the
     # same --http/--host/--port flags as before T-041.
     monkeypatch.setattr(
-        dashboard.shutil, "which", _which({"iowap-mcp": "/usr/local/bin/iowap-mcp"})
+        capability_store.shutil, "which", _which({"iowap-mcp": "/usr/local/bin/iowap-mcp"})
     )
-    argv = dashboard.resolve_mcp_spawn(7781)
+    argv = capability_store.resolve_mcp_spawn(7781)
     assert argv[0] == "/usr/local/bin/iowap-mcp"
     assert argv[1:] == ["--http", "--host", "0.0.0.0", "--port", "7781"]
 
 
 def test_neither_binary_fail_closed_no_start(
-    sup: dashboard.McpSupervisor, monkeypatch: pytest.MonkeyPatch
+    sup: capability_store.McpSupervisor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # (c) nothing resolvable → clear failure, NOTHING spawned, no pid file.
-    monkeypatch.setattr(dashboard.shutil, "which", _which({}))
+    monkeypatch.setattr(capability_store.shutil, "which", _which({}))
     calls: list = []
     sup._spawner = _capturing_spawner(calls)
     ok, msg = sup.start()
@@ -100,17 +100,17 @@ def test_neither_binary_fail_closed_no_start(
     assert "iowap-node-mcp" in msg and "iowap-mcp" in msg  # clear error
     # the resolver itself fails closed, not silently
     with pytest.raises(FileNotFoundError, match="iowap-node-mcp"):
-        dashboard.resolve_mcp_spawn(7781)
+        capability_store.resolve_mcp_spawn(7781)
 
 
 def test_spawn_args_carry_http_host_port(
-    sup: dashboard.McpSupervisor, monkeypatch: pytest.MonkeyPatch
+    sup: capability_store.McpSupervisor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # (d) through the real supervisor path: the spawned argv carries
     # --http and --host/--port exactly as before T-041, and the bearer
     # fail-closed contract still injects the token (T-016d/e).
     monkeypatch.setattr(
-        dashboard.shutil, "which", _which({"iowap-node-mcp": "/usr/local/bin/iowap-node-mcp"})
+        capability_store.shutil, "which", _which({"iowap-node-mcp": "/usr/local/bin/iowap-node-mcp"})
     )
     sup.bearer_path.write_text("iw_mcp_tok", encoding="utf-8")
     calls: list = []

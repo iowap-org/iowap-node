@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".."))
 
-from nodes.common import dashboard  # noqa: E402
+from nodes.common import capability_store  # noqa: E402
 
 _HINT = "relay-admin"
 
@@ -46,10 +46,10 @@ class _Client:
 
 
 def test_fetch_forward_panel_403_sets_forbidden(monkeypatch, caplog) -> None:
-    monkeypatch.setattr(dashboard, "_FORBIDDEN_LATCH", {})
+    monkeypatch.setattr(capability_store, "_FORBIDDEN_LATCH", {})
     client = _Client()
     with caplog.at_level(logging.INFO, logger="node-dashboard"):
-        panel = dashboard.fetch_forward_panel(
+        panel = capability_store.fetch_forward_panel(
             client=client, node_id="XB7J43T3"
         )
     assert panel["forbidden"] is True
@@ -61,11 +61,11 @@ def test_fetch_forward_panel_403_sets_forbidden(monkeypatch, caplog) -> None:
 
 
 def test_fetch_forward_panel_403_latches(monkeypatch, caplog) -> None:
-    monkeypatch.setattr(dashboard, "_FORBIDDEN_LATCH", {})
+    monkeypatch.setattr(capability_store, "_FORBIDDEN_LATCH", {})
     client = _Client()
     with caplog.at_level(logging.INFO, logger="node-dashboard"):
         for _ in range(3):
-            panel = dashboard.fetch_forward_panel(
+            panel = capability_store.fetch_forward_panel(
                 client=client, node_id="XB7J43T3"
             )
             assert panel["forbidden"] is True

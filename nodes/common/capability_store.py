@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""T-021: node-dashboard backend — capability store, publish toggle, MCP supervisor.
+"""T-058: capability-store backend — providers.yaml write side, publish
+toggle, MCP supervisor.
 
-The write-side of the node dashboard served by
-:mod:`nodes.common.onboarding` on port 7783. The dashboard is deliberately
-narrow about what it writes (board T-021, DEC #8):
+The shared write side of the three mutation paths (dashboard UI,
+MCP ``capability_*`` tools via the T-042 CLI wrap, plain CLI). T-058
+dashboard ownership split: this store is framework property and rides
+the wheel; the dashboard/onboarding UI itself is universal-node flavour
+property (``iowap.node_ui`` entry point, iowap-org/iowap-universal-node)
+and stopped shipping with the node wheel at 2.3.75. The UI contract this
+module serves is unchanged (board T-021, DEC #8):
 
 * ``<workspace>/bridge/providers.yaml`` — the capability registry shared
   with the bridge daemon (the daemon watches this file, board T-022).

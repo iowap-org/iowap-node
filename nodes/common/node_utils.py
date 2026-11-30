@@ -237,21 +237,54 @@ def _write_blank_start_status() -> None:
         logger.warning("could not write blank-start status: %s", exc)
 
 
-def _start_node_ui() -> Any:
-    """Start the node UI server (best-effort — never breaks the idle loop).
-
-    Returns the server (or ``None``). T-021: uses ``start_dashboard`` (the
-    server also serves the dashboard once the node is configured) and
-    keeps the handle in ``onboarding._active_server`` so the transition
-    from blank to configured needs no server restart.
-    """
+def _node_ui_plugins() -> list[Any]:
+    """The ``iowap.node_ui`` entry-point plugins (empty → headless, T-058)."""
     try:
-        from nodes.common import onboarding
+        from importlib import metadata as _metadata
 
-        return onboarding.start_dashboard()
-    except Exception as exc:  # noqa: BLE001 — UI must never break the idle
-        logger.warning("node UI could not start: %s", exc)
+        return list(_metadata.entry_points(group="iowap.node_ui"))
+    except Exception as exc:  # noqa: BLE001 — discovery must never break the daemon
+        logger.warning("iowap.node_ui discovery failed: %s", exc)
+        return []
+
+
+def maybe_start_node_ui() -> Any:
+    """Start the flavour UI server via the ``iowap.node_ui`` entry point.
+
+    T-058: the node UI (onboarding form / dashboard, port 7783) is
+    universal-node flavour property — the framework only resolves it
+    through the entry-point group. Without a plugin (plain wheel installs)
+    this is a no-op and the daemons run headless. Best-effort: never
+    breaks the idle loop.
+    """
+    plugins = _node_ui_plugins()
+    if not plugins:
         return None
+    try:
+        module = plugins[0].load()
+        return module.start_dashboard()
+    except Exception as exc:  # noqa: BLE001 — UI must never break the idle
+        logger.warning("node UI plugin could not start: %s", exc)
+        return None
+
+
+def maybe_stop_node_ui(server: Any) -> None:
+    """Best-effort shutdown of a plugin UI server (idempotent, never raises)."""
+    if server is None:
+        return
+    for entry in _node_ui_plugins():
+        try:
+            module = entry.load()
+        except Exception:  # noqa: BLE001 — skip broken entries
+            continue
+        shutdown = getattr(module, "shutdown", None)
+        if shutdown is not None:
+            try:
+                shutdown(server)
+            except Exception:  # noqa: BLE001 — best-effort teardown
+                logger.warning("node UI shutdown failed")
+            return
+    logger.warning("node UI shutdown: no plugin exposing shutdown() found")
 
 
 def wait_for_relay_config(
@@ -272,29 +305,32 @@ def wait_for_relay_config(
     return — the daemon's own handlers take over afterwards.
 
     With ``serve_dashboard=True`` (daemons only; ``serve_onboarding`` is
-    the T-017 alias) the node UI serves on port 7783 for the WHOLE wait
-    AND beyond it: since T-021 the same server renders the dashboard once
-    the configuration appears, so it keeps running after this function
-    returns (use :func:`nodes.common.onboarding._active_server` /
-    ``shutdown`` to stop it). Only a wait that ends WITHOUT a
-    configuration (stop_event) tears the server down.
+    the T-017 alias) the node UI is resolved through the
+    ``iowap.node_ui`` entry-point group (T-058 — the UI is universal-node
+    flavour property): with a plugin installed it serves on port 7783 for
+    the WHOLE wait AND beyond it (the same server renders the dashboard
+    once the configuration appears — state-based rendering, the plugin
+    exposes ``shutdown(server)``); on a plain wheel install (no plugin)
+    the wait is headless — the T-011 idle loop, no port, no server.
+    Only a wait that ends WITHOUT a configuration (stop_event) tears the
+    server down.
     """
     ready = relay_config_ready()
     if ready is not None:
         if serve_dashboard or serve_onboarding:
-            _start_node_ui()
+            maybe_start_node_ui()
         return ready
     logger.info(
         "blank start: no relay configuration found — idling until the "
         "node is registered (config files, SIGHUP or `iowap-cli reload`)"
     )
     _write_blank_start_status()
-    # T-017/T-021: serve the node UI (form while blank, dashboard after the
-    # configuration appears — state-based rendering, same server).
-    # Local import — onboarding imports this module.
+    # T-058: serve the node UI through the iowap.node_ui plugin (form while
+    # blank, dashboard after the configuration appears — state-based
+    # rendering, same server); headless without a plugin.
     onboarding_server = None
     if serve_dashboard or serve_onboarding:
-        onboarding_server = _start_node_ui()
+        onboarding_server = maybe_start_node_ui()
     wake = wake or threading.Event()
     stop = stop_event or threading.Event()
 
@@ -344,13 +380,8 @@ def wait_for_relay_config(
         if onboarding_server is not None and found is None:
             # T-021: a wait that found the configuration keeps the UI server
             # alive (it IS the dashboard now); only a stopped wait tears it
-            # down.
-            try:
-                from nodes.common import onboarding
-
-                onboarding.shutdown(onboarding_server)
-            except Exception:  # noqa: BLE001 — best-effort teardown
-                pass
+            # down. T-058: teardown rides the plugin contract.
+            maybe_stop_node_ui(onboarding_server)
 
 
 # ---------------------------------------------------------------------------
