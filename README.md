@@ -61,7 +61,7 @@ Your capabilities are defined in a `node.yaml`:
 node_name: "my-notifier"
 node_description: "Sends push notifications"
 capabilities:
-  notification.send:
+  - name: notification.send
     description: "Send a push notification to my phone"
     type: script
     input_schema:
@@ -101,7 +101,7 @@ That is the frozen T-005b Envelope-Contract (`handler_runner._build_stdin_payloa
 ## CLI Reference
 
 ```bash
-iowap-cli register                  # Register with a relay server
+iowap-cli node register <server>    # Register with a relay server (default port 8788)
 iowap-cli capabilities server       # List server-known capabilities
 iowap-cli capabilities publish      # Publish your capabilities
 iowap-cli task submit <capability>  # Submit a task

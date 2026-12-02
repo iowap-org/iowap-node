@@ -205,7 +205,7 @@ def _cmd_node_register(args) -> int:
     print()
     print("   ⏳ Node is pending — an admin must approve it (dashboard or admin API)")
     print("      before it can claim work.")
-    print("   Next: node-cli capabilities publish <profile> && node-daemon")
+    print("   Next: iowap-cli capabilities publish <profile> && iowap-daemon")
     return 0
 
 

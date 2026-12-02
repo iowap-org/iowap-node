@@ -12,6 +12,8 @@ Also carries the small helpers that built the client's config/logging:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -39,6 +41,31 @@ log = logging.getLogger("relay-client")
 # the last sample; on the very first call there is no previous state
 # and the cgroup rung yields nothing (falls through to loadavg).
 _CGROUP_PREV: dict[str, tuple[float, float]] = {}  # path -> (monotonic, usage)
+
+
+def _schema_hash(input_schema: dict[str, Any]) -> str:
+    """Canonical schema hash over a structure-only input schema (T-269).
+
+    FROZEN definition (server schema_check, T-274 P7, compares against
+    exactly this): the sha256 hexdigest over the UTF-8 bytes of
+
+        json.dumps(input_schema, sort_keys=True, separators=(",", ":"),
+                   ensure_ascii=False)
+
+    ``sort_keys`` makes the digest independent of the YAML key order,
+    the compact separators pin the byte form, ``ensure_ascii=False``
+    keeps non-ASCII schema text (labels) readable and stable. Callers
+    only invoke this for a dict ``input_schema`` (the heartbeat omits
+    the hash when no schema is present).
+    """
+    return hashlib.sha256(
+        json.dumps(
+            input_schema,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _read_cgroup_cpu_usage() -> tuple[str, float] | None:
@@ -826,6 +853,30 @@ class RelayClient:
     def _build_heartbeat_payload(
         self, caps: list[dict[str, Any]], in_flight: dict[str, int]
     ) -> dict[str, Any]:
+        """Assemble the heartbeat body — the ONE payload builder.
+
+        Every heartbeat sender rides this: the daemons' heartbeat loops
+        (posted to the replace-mode ``/worker-heartbeat`` endpoint, T-176)
+        and the ``node-cli heartbeat`` one-shot (T-240's ``--once``-style
+        callers pass the same shape). No second builder exists — changes
+        here reach the fleet in one place.
+
+        Capability status rows carry ``name``/``version``/``available``,
+        the T-053 metadata ladder and — since T-269 — a ``schema_hash``
+        whenever the row has a structure-only dict ``input_schema``:
+
+            schema_hash = sha256(
+                json.dumps(input_schema, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+
+        (implemented in :func:`_schema_hash` — that docstring is the
+        canonical definition). The server's submit-time schema warning
+        (T-274 P7, ``schema_check``) compares this publish-time base
+        against the payload schema at submit. Without a schema the field
+        is omitted, mirroring the T-053 omit-falsy rule for
+        ``input_schema`` itself.
+        """
         # T-210: load_source chain. os.getloadavg() reports the HOST
         # loadavg inside LXC containers (shared /proc/loadavg), so all
         # CTs on one Proxmox host reported the same number. Prefer
@@ -859,6 +910,9 @@ class RelayClient:
                 entry["description"] = cap.get("description")
             if cap.get("input_schema"):
                 entry["input_schema"] = cap.get("input_schema")
+                # T-269: publish-time base for the server's submit-time
+                # schema warning — dict schemas only, absent without one.
+                entry["schema_hash"] = _schema_hash(cap["input_schema"])
             # T-164: forward upload_modes (inline/artifact/bridge) to the
             # server so the node-capabilities table stores them and file
             # send/file get can use them for mode selection.
@@ -968,6 +1022,47 @@ class RelayClient:
         r = self._post_with_auth_retry(
             f"/relay/v2/scheduler/stages/{stage_id}/complete",
             {"node_id": self.meta["node_id"], "task_id": task_id, "result": result},
+            timeout=self.cfg.get("task_timeout", 600),
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def fail_stage(
+        self,
+        stage_id: str,
+        error: str,
+        *,
+        retryable: bool,
+        result: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Report a failed stage via the fail endpoint (T-268 node fail-path).
+
+        ``POST /relay/v2/scheduler/stages/{stage_id}/fail`` with the
+        brief-frozen body ``{"error": str, "retryable": bool, "result":
+        dict|null}``: ``retryable=True`` releases the stage back to
+        pending (until the task's retry budget is exhausted),
+        ``retryable=False`` fails the stage and the task terminal.
+
+        Same transport contract as :meth:`complete` — the single 401
+        auth replay via ``_post_with_auth_retry`` (NOT a network retry,
+        T-243) and the plain ``raise_for_status()`` exception surface
+        (``httpx.HTTPStatusError`` carries ``.response``) — so a caller's
+        404-rescue logic treats a fail POST exactly like a complete POST
+        (the stage may already be gone server-side).
+
+        ``retryable`` comes from the runner's origin tag (T-268):
+        ``result["_handler"]["origin"] == "out_of_band"`` → retryable,
+        in-band verdicts are terminal (Ronny 2026-12-02: the exit code
+        decides).
+        """
+        body: dict[str, Any] = {
+            "error": error,
+            "retryable": retryable,
+            "result": result,
+        }
+        r = self._post_with_auth_retry(
+            f"/relay/v2/scheduler/stages/{stage_id}/fail",
+            body,
             timeout=self.cfg.get("task_timeout", 600),
         )
         r.raise_for_status()

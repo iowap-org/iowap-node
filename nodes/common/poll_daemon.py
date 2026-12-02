@@ -319,7 +319,15 @@ class Daemon:
                     artifact_hydration.resolve_workspace(),
                 )
                 if hydro_error is not None:
-                    result = {"status": "error", "error": hydro_error}
+                    # T-268: hydration failures have no exit context — the
+                    # unowned ref fails the stage honestly (terminal) —
+                    # tagged in_band so the fail branch reports
+                    # retryable=False.
+                    result = {
+                        "status": "error",
+                        "error": hydro_error,
+                        "_handler": {"origin": "in_band"},
+                    }
                 else:
                     stage["payload"] = hydrated
                     result = run_handler(
@@ -329,23 +337,90 @@ class Daemon:
                         timeout=int(cap.get("timeout", 300)),
                     )
             try:
-                self.client.complete(str(task_id), str(stage_id), result)
-                with self._lock:
-                    # T-238: count by error VALUE, not key presence —
-                    # handler_runner passes conforming completed envelopes
-                    # with "error": null through verbatim; null is not a
-                    # failure (it used to bump tasks_failed/_failed_tasks
-                    # and starve later stages of a multi-stage task via the
-                    # max_retries skip).
-                    if result.get("error") is not None:
+                error_value = result.get("error")
+                if error_value is not None:
+                    # T-268: a non-null error VALUE (T-238 gate) reaches the
+                    # scheduler via the FAIL endpoint instead of /complete —
+                    # complete() delivered failures with status="completed",
+                    # so stage status `failed` was unreachable from handler
+                    # errors and the retry budget never applied.
+                    # Ronny 2026-12-02 (DECISIONS.md): the runner's origin
+                    # tag decides — out_of_band kills (non-zero exit,
+                    # timeout, output cap) are retryable, exit-0 verdicts
+                    # (conforming error envelope, legacy bare error dict,
+                    # normalize failures, unowned-ref hydration) are
+                    # terminal (no re-run: side-effect argument).
+                    origin = result.get("_handler")
+                    retryable = isinstance(origin, dict) and (
+                        origin.get("origin") == "out_of_band"
+                    )
+                    error_text = (
+                        error_value
+                        if isinstance(error_value, str)
+                        else str(error_value)
+                    )
+                    reported = False
+                    try:
+                        self.client.fail_stage(
+                            str(stage_id),
+                            error_text,
+                            retryable=retryable,
+                            result=result,
+                        )
+                        reported = True
+                    except Exception as fail_exc:  # noqa: BLE001
+                        # Same 404 rescue as complete (T-001c-c): the stage
+                        # may already be gone server-side (expired /
+                        # complete_by_script opt-in beat us) — the result
+                        # rides a task note instead of being dropped, and
+                        # the claim loop never crashes on the report.
+                        fail_resp = getattr(fail_exc, "response", None)
+                        if (
+                            getattr(fail_resp, "status_code", None) == 404
+                            and task_id
+                        ):
+                            fail_saved = post_result_rescue_note(
+                                self.client,
+                                str(task_id),
+                                str(stage_id),
+                                result,
+                                reason=str(fail_exc),
+                            )
+                            if fail_saved:
+                                log.info(
+                                    "stage %s fail rejected (404) — result rescued as note",
+                                    stage_id,
+                                )
+                        log.error(
+                            "failed to report stage failure for %s: %s",
+                            stage_id,
+                            fail_exc,
+                        )
+                    with self._lock:
+                        # T-238: the failure count stays value-based —
+                        # counted exactly once per failing stage whether
+                        # or not the POST reached the server. The claim
+                        # loop's _failed_tasks >= max_retries skip stays
+                        # unchanged (re-claim-storm guard on THIS node;
+                        # other nodes follow the released stage — fleet
+                        # retry).
                         self.tasks_failed += 1
-                        # T-060: count handler-reported errors so the
-                        # claim loop can stop reclaiming this task.
                         if task_id is not None:
                             self._failed_tasks[str(task_id)] = (
                                 self._failed_tasks.get(str(task_id), 0) + 1
                             )
-                    else:
+                    if reported:
+                        log.info(
+                            "reported stage %s as failed (retryable=%s)",
+                            stage_id,
+                            retryable,
+                        )
+                else:
+                    self.client.complete(str(task_id), str(stage_id), result)
+                    with self._lock:
+                        # T-238: a completed envelope ("error": null or no
+                        # error key) is a completion — the counting above
+                        # fires only for a non-null error VALUE.
                         self.tasks_completed += 1
                         # T-046: the completed task runs its budget meter —
                         # bridge caps with cost>0 increment the persisted
@@ -358,7 +433,7 @@ class Daemon:
                         artifact_hydration.record_result_artifacts(
                             result, str(task_id or "")
                         )
-                log.info("completed stage %s", stage_id)
+                    log.info("completed stage %s", stage_id)
             except Exception as exc:  # noqa: BLE001
                 # T-001c-c: the stage is gone server-side (404: expired/
                 # re-queued/failed) — the handler's result is rescued as a
@@ -396,6 +471,20 @@ class Daemon:
                     self._failed_tasks[str(task_id)] = (
                         self._failed_tasks.get(str(task_id), 0) + 1
                     )
+            # T-268: an execution exception (bridge provider down —
+            # including retryable ones — a died hydration, anything that
+            # raised before a result existed) has no exit context →
+            # out-of-band by definition: release the stage via the fail
+            # endpoint instead of waiting for the claim TTL to requeue it
+            # (same outcome, faster and honest). Best-effort POST in its
+            # own try/except — a transport problem here must never kill
+            # the claim loop / stage thread (T-237/T-185 hardening rules).
+            try:
+                self.client.fail_stage(str(stage_id), str(exc), retryable=True)
+            except Exception as fail_exc:  # noqa: BLE001
+                log.warning(
+                    "fail report for stage %s failed: %s", stage_id, fail_exc
+                )
             log.error("stage %s execution failed: %s", stage_id, exc)
         finally:
             self._release_reservation(name, cost)

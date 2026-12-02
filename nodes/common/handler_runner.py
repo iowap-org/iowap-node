@@ -49,6 +49,19 @@ capability declaration reference):
   ``MAX_HANDLER_STDOUT_BYTES``/``MAX_HANDLER_STDERR_BYTES``; exceeding the
   cap fails the stage instead of letting a runaway handler OOM the daemon.
 
+Origin tag (T-268): every returned dict carries ``_handler.origin`` —
+``"in_band"`` (exit 0: conforming error envelope, legacy bare error
+dict, AND the normalize-failure classes — invalid JSON, non-object
+JSON, invalid status, missing result object; the handler RAN and gave
+its own verdict) and ``"out_of_band"`` (non-zero exit "handler exited
+with code N", timeout "handler timeout after Ns", output-cap kill, and
+spawn failures — no exit context, the handler never produced a verdict).
+The daemon's fail branch reads this tag to set ``retryable`` on the
+``/fail`` endpoint POST (Ronny 2026-12-02: the exit code decides).
+T-238 semantics (value-based counting, ``error: null`` ≠ failure) are
+unaffected — the tag only classifies the ORIGIN of a failure, never its
+count.
+
 Retry behaviour (T-060): non-zero exit, timeout, invalid-JSON-on-exit-0
 and complete-endpoint failures all increment the daemon-side per-task
 failure counter (and the server-side ``retry_count`` via the released
@@ -362,8 +375,12 @@ def run_handler(
             env=env,
             start_new_session=True,  # T-188: own process group → killpg reaches the tree
         )
-    except OSError as exc:
-        return {"error": f"handler failed to start: {exc}", "stderr": ""}
+    except OSError as exc:  # T-268: no exit context — never produced a verdict
+        return {
+            "error": f"handler failed to start: {exc}",
+            "stderr": "",
+            "_handler": {"origin": "out_of_band"},
+        }
 
     out_holder: list[tuple[bytes, bool]] = []
     err_holder: list[tuple[bytes, bool]] = []
@@ -437,10 +454,16 @@ def run_handler(
     stderr = _safe_decode(stderr_bytes)
 
     if timed_out:
-        return {"error": f"handler timeout after {timeout}s", "stderr": stderr}
+        # T-268: a kill is out-of-band (no handler verdict, retry is safe).
+        return {
+            "error": f"handler timeout after {timeout}s",
+            "stderr": stderr,
+            "_handler": {"origin": "out_of_band"},
+        }
 
     # T-191 (F4): a handler must not be able to OOM the daemon through stdout.
     if stdout_overflowed or stderr_overflowed:
+        # T-268: the cap kill is out-of-band by definition.
         return {
             "error": (
                 "handler output exceeded the size limit "
@@ -449,6 +472,7 @@ def run_handler(
             ),
             "stdout": stdout,
             "stderr": stderr,
+            "_handler": {"origin": "out_of_band"},
         }
 
     if proc.returncode != 0:
@@ -456,11 +480,16 @@ def run_handler(
             "error": f"handler exited with code {proc.returncode}",
             "stderr": stderr,
             "stdout": stdout,
+            "_handler": {"origin": "out_of_band"},
         }
 
     # Exit 0: stdout must be valid JSON result.
     if not stdout.strip():
-        return {"error": "handler produced no stdout output", "stderr": stderr}
+        return {
+            "error": "handler produced no stdout output",
+            "stderr": stderr,
+            "_handler": {"origin": "in_band"},
+        }
 
     try:
         # Guard kept separate from normalize so the non-JSON error keeps
@@ -471,6 +500,7 @@ def run_handler(
             "error": f"handler stdout is not valid JSON: {exc.msg}",
             "stdout": stdout,
             "stderr": stderr,
+            "_handler": {"origin": "in_band"},
         }
 
     # T-005b Envelope-Contract: normalize handler stdout at this single
@@ -491,6 +521,10 @@ def run_handler(
     parsed["_handler"]["stderr"] = stderr
     parsed["_handler"]["stdout_length"] = len(stdout)
     parsed["_handler"]["exit_code"] = proc.returncode
+    # T-268: exit 0 — every classification from here (conforming
+    # completed envelope, conforming error envelope, legacy bare error
+    # dict, normalize failure) originates from the handler's own run.
+    parsed["_handler"]["origin"] = "in_band"
     return parsed
 
 

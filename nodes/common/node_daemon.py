@@ -988,17 +988,21 @@ class SseDaemon:
                 # T-003: a bridge capability forwards to the provider
                 # (POST /v1/exec/<name>) instead of running a local
                 # handler. Terminal errors return an error envelope
-                # (completed below); retryable errors raise
-                # BridgeRetryableError → generic failure path → the
-                # claim expires and the relay requeues. Input hydration
-                # (T-051) happens inside execute_bridge_task.
+                # (reported via the fail endpoint below); retryable errors
+                # raise BridgeRetryableError → the generic execution-error
+                # path reports fail_stage(retryable=True) — the stage is
+                # released at once instead of waiting for the claim TTL
+                # to requeue it. Input hydration (T-051) happens inside
+                # execute_bridge_task.
                 result = bridge.execute_bridge_task(self.client, cap, stage)
             else:
                 # T-051: input hydration BEFORE the local exec — artifact
                 # refs in the stage payload (T-179 envelope) download into
                 # the node workspace and the payload fields rewrite to
                 # workspace-relative paths; the handler never sees an id.
-                # An unowned ref fails the stage honestly (terminal).
+                # An unowned ref fails the stage honestly (terminal) —
+                # tagged in_band: no exit context exists, the fail branch
+                # must report retryable=False (T-268).
                 hydrated, hydro_error = artifact_hydration.hydrate_stage_params(
                     self.client,
                     stage.get("payload"),
@@ -1006,7 +1010,11 @@ class SseDaemon:
                     artifact_hydration.resolve_workspace(),
                 )
                 if hydro_error is not None:
-                    result = {"status": "error", "error": hydro_error}
+                    result = {
+                        "status": "error",
+                        "error": hydro_error,
+                        "_handler": {"origin": "in_band"},
+                    }
                 else:
                     stage["payload"] = hydrated
                     result = run_handler(
@@ -1023,17 +1031,91 @@ class SseDaemon:
                         timeout=_handler_timeout(cap),
                     )
             try:
-                self.client.complete(str(task_id), str(stage_id), result)
-                with self._lock:
-                    # T-238: count by error VALUE, not key presence — see
-                    # node_cli._run_stage.
-                    if result.get("error") is not None:
+                error_value = result.get("error")
+                if error_value is not None:
+                    # T-268: a non-null error VALUE (T-238 gate) reaches the
+                    # scheduler via the FAIL endpoint instead of /complete —
+                    # complete() delivered failures with status="completed",
+                    # so stage status `failed` was unreachable from handler
+                    # errors and the retry budget never applied.
+                    # Ronny 2026-12-02 (DECISIONS.md): the runner's origin
+                    # tag decides — out_of_band kills (non-zero exit,
+                    # timeout, output cap) are retryable, exit-0 verdicts
+                    # (conforming error envelope, legacy bare error dict,
+                    # normalize failures, unowned-ref hydration) are
+                    # terminal (no re-run: side-effect argument).
+                    origin = result.get("_handler")
+                    retryable = isinstance(origin, dict) and (
+                        origin.get("origin") == "out_of_band"
+                    )
+                    error_text = (
+                        error_value
+                        if isinstance(error_value, str)
+                        else str(error_value)
+                    )
+                    reported = False
+                    try:
+                        self.client.fail_stage(
+                            str(stage_id),
+                            error_text,
+                            retryable=retryable,
+                            result=result,
+                        )
+                        reported = True
+                    except Exception as fail_exc:  # noqa: BLE001
+                        # Same 404 rescue as complete (T-001c-c): the stage
+                        # may already be gone server-side (expired /
+                        # complete_by_script opt-in beat us) — the result
+                        # rides a task note instead of being dropped, and
+                        # the SSE stage thread never crashes on the report
+                        # (T-237/T-185 thread-hardening rules).
+                        fail_resp = getattr(fail_exc, "response", None)
+                        if (
+                            getattr(fail_resp, "status_code", None) == 404
+                            and task_id
+                        ):
+                            fail_saved = post_result_rescue_note(
+                                self.client,
+                                str(task_id),
+                                str(stage_id),
+                                result,
+                                reason=str(fail_exc),
+                            )
+                            if fail_saved:
+                                log.info(
+                                    "stage %s fail rejected (404) — result rescued as note",
+                                    stage_id,
+                                )
+                        log.error(
+                            "failed to report stage failure for %s: %s",
+                            stage_id,
+                            fail_exc,
+                        )
+                    with self._lock:
+                        # T-238: the failure count stays value-based —
+                        # counted exactly once per failing stage whether
+                        # or not the POST reached the server. The claim
+                        # loop's _failed_tasks >= max_retries skip stays
+                        # unchanged (re-claim-storm guard on THIS node;
+                        # other nodes follow the released stage — fleet
+                        # retry).
                         self.tasks_failed += 1
                         if task_id is not None:
                             self._failed_tasks[str(task_id)] = (
                                 self._failed_tasks.get(str(task_id), 0) + 1
                             )
-                    else:
+                    if reported:
+                        log.info(
+                            "reported stage %s as failed (retryable=%s)",
+                            stage_id,
+                            retryable,
+                        )
+                else:
+                    self.client.complete(str(task_id), str(stage_id), result)
+                    with self._lock:
+                        # T-238: a completed envelope ("error": null or no
+                        # error key) is a completion — the fail branch above
+                        # fires only for a non-null error VALUE.
                         self.tasks_completed += 1
                         # T-046: budget meter at the completion site (see
                         # poll_daemon._run_stage — bridge caps with cost>0).
@@ -1044,7 +1126,7 @@ class SseDaemon:
                         artifact_hydration.record_result_artifacts(
                             result, str(task_id or "")
                         )
-                log.info("completed stage %s", stage_id)
+                    log.info("completed stage %s", stage_id)
             except Exception as exc:  # noqa: BLE001
                 # T-179 task 5: complete_by_script — when the handler
                 # script completed the stage itself, the relay answers
@@ -1105,6 +1187,20 @@ class SseDaemon:
                     self._failed_tasks[str(task_id)] = (
                         self._failed_tasks.get(str(task_id), 0) + 1
                     )
+            # T-268: an execution exception (bridge provider down —
+            # including retryable ones — a died hydration, anything that
+            # raised before a result existed) has no exit context →
+            # out-of-band by definition: release the stage via the fail
+            # endpoint instead of waiting for the claim TTL to requeue it
+            # (same outcome, faster and honest). Best-effort POST in its
+            # own try/except — a transport problem here must never kill
+            # the SSE stage thread (T-237/T-185 hardening rules).
+            try:
+                self.client.fail_stage(str(stage_id), str(exc), retryable=True)
+            except Exception as fail_exc:  # noqa: BLE001
+                log.warning(
+                    "fail report for stage %s failed: %s", stage_id, fail_exc
+                )
             log.error("stage %s execution failed: %s", stage_id, exc)
         finally:
             self._release_reservation(name, cost)
