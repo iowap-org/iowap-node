@@ -82,6 +82,10 @@ from nodes.common.node_utils import (
     wait_for_relay_config,
     write_json_atomic,
 )
+from nodes.common.node_utils import (  # noqa: F401 — the alias pair re-exports the T-179 helper names (T-270 shared-helper move)
+    ALREADY_COMPLETED_DETAIL as _ALREADY_COMPLETED_DETAIL,
+    is_already_completed as _is_already_completed,
+)
 from nodes.common.relay_client import RelayClient, _setup_logging
 
 # ---------------------------------------------------------------------------
@@ -240,27 +244,10 @@ def _sse_stream_timeout() -> httpx.Timeout:
         pool=5.0,
     )
 
-# T-179 Task 5: the relay's 404 detail when a stage is already completed
-# (iowap-server api/v2/scheduler.py, complete endpoint).
-_ALREADY_COMPLETED_DETAIL = "not claimed by this node, or not in claimed status"
-
-
-def _is_already_completed(exc: BaseException) -> bool:
-    """Return True if ``exc`` is the relay's 404 'already completed' answer.
-
-    Used by the ``complete_by_script`` opt-in (T-179 Task 5): when a
-    handler script completes the stage itself, the daemon's fallback
-    ``complete`` call is rejected with this exact 404 detail — that is a
-    success, not a failure.
-    """
-    response = getattr(exc, "response", None)
-    if response is None or getattr(response, "status_code", None) != 404:
-        return False
-    try:
-        detail = response.json().get("detail", "")
-    except Exception:  # noqa: BLE001 — non-JSON body can never match
-        return False
-    return _ALREADY_COMPLETED_DETAIL in detail
+# T-179 Task 5 / T-270: the 'already completed' 404 detail and its
+# matcher live in node_utils now (shared with poll_daemon); the module
+# names ``_ALREADY_COMPLETED_DETAIL`` / ``_is_already_completed`` stay
+# importable from here (re-export aliases above).
 
 
 def _daemon_label() -> str:

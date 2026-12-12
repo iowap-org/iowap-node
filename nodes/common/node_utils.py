@@ -1139,3 +1139,29 @@ def post_result_rescue_note(
             stage_id,
         )
         return False
+
+
+# T-179 Task 5: the relay's 404 detail when a stage is already completed
+# (iowap-server api/v2/scheduler.py, complete endpoint).
+ALREADY_COMPLETED_DETAIL = "not claimed by this node, or not in claimed status"
+
+
+def is_already_completed(exc: BaseException) -> bool:
+    """Return True if ``exc`` is the relay's 404 'already completed' answer.
+
+    Shared complete_by_script gate (T-270, review ID-IOWAP-02): the SSE
+    daemon encoded this check in ``node_daemon._is_already_completed``
+    while the poll daemon lacked it, so with ``complete_by_script`` set
+    a handler-completed stage counted as a FAILURE in poll mode (the
+    per-task retry budget starved the task although every stage ran
+    clean). Both daemons now route through this helper — one copy of
+    the semantics, matching the server 404 detail verbatim.
+    """
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) != 404:
+        return False
+    try:
+        detail = response.json().get("detail", "")
+    except Exception:  # noqa: BLE001 — non-JSON body can never match
+        return False
+    return ALREADY_COMPLETED_DETAIL in detail

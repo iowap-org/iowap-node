@@ -11,7 +11,12 @@ Contract (docs: /relay/v2/docs/node/handlers/contract — the
 handler-primitive reference; /relay/v2/docs/node/capabilities —
 capability declaration reference):
 
-* Environment variables set before execution::
+* Environment: the handler inherits a WHITELISTED subset of the daemon
+  environment (P2-03, T-270): ``PATH``, ``HOME``, ``LANG``, every
+  ``IOWAP_*``/``RELAY_*`` key the daemon env defines, plus the keys a
+  capability opts into via ``config.handler_env_keys`` (list of env
+  names). Other daemon-env secrets are NOT forwarded. On top of the
+  base the following context variables are set before execution::
 
       RELAY_STAGE_ID      Stage ID from claim
       RELAY_TASK_ID       Task ID from claim
@@ -91,6 +96,23 @@ HANDLER_ENV_KEYS = (
     "RELAY_TOKEN_FILE",
 )
 
+# P2-03 (T-270 env whitelist): handlers inherit a MINIMAL environment
+# instead of the full daemon process environment (review ID-IOWAP-03 —
+# ``env = dict(os.environ)`` leaked every secret in the daemon env, e.g.
+# GitHub/Git tokens or ssh agent sockets, into the handler). The base
+# env is:
+#   * ``HANDLER_BASE_ENV_KEYS`` — the process keys a child needs to
+#     resolve interpreters and paths;
+#   * every key under ``HANDLER_ENV_PREFIXES`` — the operator levers
+#     this runtime documents (IOWAP_*/RELAY_*);
+#   * the per-capability opt-in list ``config.handler_env_keys``
+#     (the "opt-out" lever: keys a restricted handler genuinely needs,
+#     e.g. one provider token — see ``_handler_env_keys``).
+# Anything else stays out; handlers that need more either declare the
+# key in the capability profile or inline it in the handler command.
+HANDLER_BASE_ENV_KEYS = ("PATH", "HOME", "LANG")
+HANDLER_ENV_PREFIXES = ("IOWAP_", "RELAY_")
+
 # T-191 (F4): the handler shares the daemon process, so an unbounded stdout
 # buffer is an OOM vector — a handler that accidentally dumps a huge file to
 # stdout would take down the process holding the agent, file-serve and
@@ -147,18 +169,77 @@ def _read_stream_bounded(stream: Any, limit: int) -> tuple[bytes, bool]:
 
 
 
+def _handler_env_keys(
+    stage: dict[str, Any], context: dict[str, Any]
+) -> tuple[str, ...]:
+    """Resolve the per-capability env passthrough list (P2-03, T-270).
+
+    Reads the active profile's capability ``config.handler_env_keys`` —
+    the opt-out lever of the restricted env: keys a handler genuinely
+    needs from the daemon environment that are not base keys and carry
+    no ``HANDLER_ENV_PREFIXES`` prefix. The capability name resolution
+    mirrors the ``RELAY_CAPABILITY`` overlay: the context value (always
+    set by both daemons) wins, the stage's ``capability`` field is the
+    fallback.
+
+    Any lookup problem (profile unreadable, capability unknown, config
+    not a mapping, the list not a list of non-empty strings) resolves to
+    NO passthrough — a config hiccup must never widen the environment;
+    a handler that truly needed a listed key then fails loudly instead
+    of being kept alive by a stale profile.
+    """
+    cap_name = context.get("RELAY_CAPABILITY") or stage.get("capability")
+    if not cap_name:
+        return ()
+    try:
+        for cap in node_config.load_active_profile():
+            if cap.get("name") == cap_name:
+                cfg = cap.get("config")
+                if isinstance(cfg, dict):
+                    keys = cfg.get("handler_env_keys")
+                    if isinstance(keys, list):
+                        return tuple(
+                            key for key in keys if isinstance(key, str) and key
+                        )
+                break
+    except Exception:  # noqa: BLE001 — resolve to the restricted default
+        return ()
+    return ()
+
+
 def _build_env(stage: dict[str, Any], context: dict[str, Any]) -> dict[str, str]:
     """Build the environment dict for the handler subprocess.
 
-    Inherits the current process environment and overlays the relay
-    context variables. Stage-derived values (``RELAY_STAGE_ID``,
+    P2-03 (T-270, review ID-IOWAP-03): the handler inherits a WHITELISTED
+    subset of the daemon environment, not the full ``os.environ``:
+
+    * ``HANDLER_BASE_ENV_KEYS`` (``PATH``, ``HOME``, ``LANG``);
+    * every ``IOWAP_*`` / ``RELAY_*`` key from the daemon env
+      (``HANDLER_ENV_PREFIXES`` — documented operator levers);
+    * the per-capability opt-in list ``config.handler_env_keys``
+      (:func:`_handler_env_keys`) for keys a handler genuinely needs.
+
+    Anything else (GitHub tokens, ssh agent sockets, ...) stays out of
+    the handler env. The relay context variables are overlaid afterwards
+    unchanged: stage-derived values (``RELAY_STAGE_ID``,
     ``RELAY_TASK_ID``, ``RELAY_CAPABILITY``) are populated from the
     claimed stage when not already supplied by ``context``; node-level
     values (``RELAY_NODE_ID``, ``RELAY_BASE_URL``, ``RELAY_TOKEN_FILE``)
     always come from ``context``. Missing values are set to the empty
     string so the handler can rely on the keys always being present.
     """
-    env = dict(os.environ)
+    env: dict[str, str] = {}
+    # Restricted base inheritance (P2-03): capability-specific opt-ins
+    # (3rd loop) win over the prefixes (2nd loop) and the base keys.
+    for key in HANDLER_BASE_ENV_KEYS:
+        if key in os.environ:
+            env[key] = os.environ[key]
+    for key, value in os.environ.items():
+        if key.startswith(HANDLER_ENV_PREFIXES):
+            env[key] = value
+    for key in _handler_env_keys(stage, context):
+        if key in os.environ:
+            env[key] = os.environ[key]
     # Stage-derived defaults (context may override).
     stage_defaults = {
         "RELAY_STAGE_ID": stage.get("stage_id"),

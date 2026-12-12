@@ -49,6 +49,7 @@ from nodes.common.node_config import (
 from nodes.common.node_utils import (
     STATUS_PATH,
     TOKEN_PATH,
+    is_already_completed,
     load_json,
     post_result_rescue_note,
     wait_for_relay_config,
@@ -435,11 +436,36 @@ class Daemon:
                         )
                     log.info("completed stage %s", stage_id)
             except Exception as exc:  # noqa: BLE001
+                # T-179 task 5 (T-270 parity): complete_by_script — when the
+                # handler script completed the stage itself, the relay
+                # answers with the 404 "not claimed" detail. With opt-in
+                # that counts as success, not as failure — same rescue
+                # semantics as the SSE daemon via the shared
+                # node_utils.is_already_completed helper.
+                script_complete = bool((cap.get("config") or {}).get(
+                    "complete_by_script"
+                ))
+                if script_complete and is_already_completed(exc):
+                    with self._lock:
+                        self.tasks_completed += 1
+                        # T-046: a script-completed stage IS a completed
+                        # capability task (T-179 opt-in) — it meters too.
+                        budget_meter.record_stage_cost(cap, cost)
+                    # T-051: the script-completed stage IS a completed
+                    # task — the artifacts its result declares bind to
+                    # the submitter as well (best effort, never raises).
+                    artifact_hydration.record_result_artifacts(
+                        result, str(task_id or "")
+                    )
+                    log.info(
+                        "stage %s already completed by script — counted as done",
+                        stage_id,
+                    )
+                    return
                 # T-001c-c: the stage is gone server-side (404: expired/
                 # re-queued/failed) — the handler's result is rescued as a
                 # task note instead of being dropped. Other failures stay
-                # plain (retryable); there is no complete_by_script
-                # fallthrough here.
+                # plain (retryable).
                 cli_resp = getattr(exc, "response", None)
                 if (
                     getattr(cli_resp, "status_code", None) == 404
