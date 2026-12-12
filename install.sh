@@ -9,6 +9,13 @@ PYTHON_MIN="${IOWAP_PYTHON_MIN:-3.11}"
 RELAY_URL="${IOWAP_RELAY_URL:-}"
 NONINTERACTIVE="${IOWAP_NONINTERACTIVE:-0}"
 MODE="${IOWAP_MODE:-}"
+# Hardening knobs for the generated systemd user unit — see the P1-01 note
+# above the unit writer below. IOWAP_HARDENING: unset = auto (fresh installs
+# hardened, update-mode re-runs keep the legacy unit shape), '1' = force on,
+# '0' = force off. Limits: systemd sizing syntax (e.g. 4G) / plain integer.
+HARDENING="${IOWAP_HARDENING:-}"
+DAEMON_MEMORY_MAX="${IOWAP_DAEMON_MEMORY_MAX:-4G}"
+DAEMON_TASKS_MAX="${IOWAP_DAEMON_TASKS_MAX:-512}"
 
 log() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -91,6 +98,19 @@ case "$MODE" in
     ;;
 esac
 
+# P1-01 hardening decision. Fresh installs get the safe hardened subset by
+# default; EXISTING nodes (update mode) are never switched over
+# automatically — handlers may shell out to sudo / cross /tmp and a
+# per-handler compat check (sudo paths, cross-unit tmp sharing) must happen
+# first. Force either way: IOWAP_HARDENING=1|0.
+case "$HARDENING" in
+  "") if [ "$MODE" = "update" ]; then HARDENING=0; else HARDENING=1; fi ;;
+  0|1) ;;
+  *) die "IOWAP_HARDENING must be 0 or 1 (got '$HARDENING')" ;;
+esac
+[ -n "$DAEMON_MEMORY_MAX" ] || die "IOWAP_DAEMON_MEMORY_MAX must not be empty (e.g. 4G)"
+[ -n "$DAEMON_TASKS_MAX" ] || die "IOWAP_DAEMON_TASKS_MAX must not be empty (e.g. 512)"
+
 ensure_deps
 
 if [ "$MODE" = "override" ]; then
@@ -149,16 +169,16 @@ if [ "$MODE" != "update" ]; then
 
   # Resolve the relay URL: discovery prints it on stdout, `relay set` pins base_url.
   if [ "${RELAY_DISCOVER:-0}" = "1" ]; then
-    DISCOVERED_URL="$("$INSTALL_DIR/.venv/bin/node-cli" relay discover 2>/dev/null | head -n1 || true)"
+    DISCOVERED_URL="$("$INSTALL_DIR/.venv/bin/iowap-cli" relay discover 2>/dev/null | head -n1 || true)"
     RELAY_URL="${DISCOVERED_URL:-}"
   fi
 
   if [ -n "$RELAY_URL" ]; then
-    "$INSTALL_DIR/.venv/bin/node-cli" relay set --server-url "$RELAY_URL" >/dev/null || true
+    "$INSTALL_DIR/.venv/bin/iowap-cli" relay set --server-url "$RELAY_URL" >/dev/null || true
     log "Relay pinned: $RELAY_URL"
   else
     # No URL (discover found nothing): unpin so daemon-side mDNS discovery works.
-    "$INSTALL_DIR/.venv/bin/node-cli" relay set --discover >/dev/null 2>&1 || true
+    "$INSTALL_DIR/.venv/bin/iowap-cli" relay set --discover >/dev/null 2>&1 || true
     log "No relay URL set - discovery enabled (mDNS)"
   fi
 
@@ -178,13 +198,41 @@ if [ "$MODE" != "update" ]; then
       DEFAULT_NODE_NAME="$(hostname)"
       ask NODE_NAME "Node name [$DEFAULT_NODE_NAME]:" "$DEFAULT_NODE_NAME"
       log "Registering with relay ($RELAY_URL) as node '$NODE_NAME'..."
-      "$INSTALL_DIR/.venv/bin/node-cli" node register "$RELAY_URL" --name "$NODE_NAME" ${FORCE_FLAG:+"$FORCE_FLAG"} || log "Registration failed - run manually: node-cli node register $RELAY_URL --name \"$NODE_NAME\" $FORCE_FLAG"
+      "$INSTALL_DIR/.venv/bin/iowap-cli" node register "$RELAY_URL" --name "$NODE_NAME" ${FORCE_FLAG:+"$FORCE_FLAG"} || log "Registration failed - run manually: iowap-cli node register $RELAY_URL --name \"$NODE_NAME\" $FORCE_FLAG"
     fi
   fi
 fi
 
 UNIT_DIR="$HOME/.config/systemd/user"
 mkdir -p "$UNIT_DIR"
+
+# P1-01: since the 2.3.43 rebrand, [project.scripts] registers ONLY
+# `iowap-cli`/`iowap-daemon` — template units ExecStarting
+# `.venv/bin/node-daemon` never start (systemd exit 203: file does not
+# exist after pip install). `--foreground` is the default flag, kept
+# explicit for parity with hand-tuned fleet units (README
+# "systemd user unit & fleet check").
+#
+# Hardening = safe SUBSET only on the template unit:
+#   NoNewPrivileges=yes — syscall gate, no path changes
+#   PrivateTmp=true     — /tmp namespace per unit (handlers spawned by the
+#                         daemon share it; cross-unit /tmp sharing breaks)
+#   MemoryMax/TasksMax  — cgroup v2 limits (older hosts ignore them with a
+#                         journal warning)
+# Deliberately ABSENT: ProtectHome=read-only — handlers must write under
+# $HOME (workspaces, uploaded scripts; verified review trade-off), and
+# sudo-reliant handlers break under a privilege-gated read-only home.
+# Exactly because handlers differ per node (sudo paths, tmp sharing), an
+# EXISTING node is never hardened automatically: the operator opts in via
+# IOWAP_HARDENING=1 after the per-handler compat check.
+HARDEN_LINES=""
+if [ "$HARDENING" = "1" ]; then
+  HARDEN_LINES="# hardened subset (safe defaults; why ProtectHome is absent: see P1-01 note)
+NoNewPrivileges=yes
+PrivateTmp=true
+MemoryMax=${DAEMON_MEMORY_MAX}
+TasksMax=${DAEMON_TASKS_MAX}"
+fi
 cat >"$UNIT_DIR/iowap-node-daemon.service" <<EOF
 [Unit]
 Description=IOWAP node daemon
@@ -193,16 +241,31 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/.venv/bin/node-daemon
+ExecStart=$INSTALL_DIR/.venv/bin/iowap-daemon --foreground
 Restart=on-failure
 RestartSec=5
 Environment=HOME=$HOME
+${HARDEN_LINES}
 
 [Install]
 WantedBy=default.target
 EOF
 systemctl --user daemon-reload 2>/dev/null || true
-log "Systemd user unit written: iowap-node-daemon.service"
+if [ "$HARDENING" = "1" ]; then
+  log "Systemd user unit written: iowap-node-daemon.service (hardened subset)"
+  if [ "${IOWAP_HARDENING:-}" = "1" ] && [ "$MODE" = "update" ]; then
+    log "WARN: hardened unit forced onto an existing node (IOWAP_HARDENING=1)."
+    log "      Re-check every handler that shells out to sudo"
+    log "      (NoNewPrivileges) or shares /tmp across units (PrivateTmp)."
+  fi
+else
+  log "Systemd user unit written: iowap-node-daemon.service (unhardened)"
+  if [ "$MODE" = "update" ]; then
+    log "NOTE: existing node kept the unhardened template (default). After a"
+    log "      per-handler sudo/tmp compat check, opt in with:"
+    log "      IOWAP_HARDENING=1 bash install.sh"
+  fi
+fi
 
 if [ "$MODE" != "update" ]; then
   ask ENABLE "Enable/start iowap-node-daemon via systemd? (y/n)" "y"
@@ -214,5 +277,11 @@ fi
 log ""
 log "Done. Next:"
 log "  - config: $HOME/.relay/relay_config.json"
-log "  - node-cli: $INSTALL_DIR/.venv/bin/node-cli"
+log "  - iowap-cli: $INSTALL_DIR/.venv/bin/iowap-cli"
 log "  - daemon: systemctl --user status iowap-node-daemon"
+log "  - fleet unit check (pre-2.3.43 installs / hand-tuned units):"
+log "    systemctl --user cat iowap-node-daemon.service | grep -i execstart"
+log "    '.venv/bin/iowap-daemon' = current template;"
+log "    '.venv/bin/node-daemon' = stale pre-rebrand unit (dead, exit 203);"
+log "    'python -m nodes.common.node_daemon' = hand-tuned unit (keep)"
+log "    Details: README 'systemd user unit & fleet check'."

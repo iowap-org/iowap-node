@@ -46,6 +46,41 @@ iowap-cli capabilities publish default
 **Updates**: `iowap-cli update check` (node + MCP toolkit) and
 `iowap-cli update apply` — PyPI-first with the GitHub release as fallback.
 
+### systemd user unit & fleet check
+
+The installer writes `~/.config/systemd/user/iowap-node-daemon.service`
+with `ExecStart=<install-dir>/.venv/bin/iowap-daemon --foreground`.
+Since the 2.3.43 rebrand `[project.scripts]` registers only
+`iowap-cli`/`iowap-daemon` — units still ExecStarting
+`.venv/bin/node-daemon` never start (systemd exit 203: the file is not
+created by a post-rebrand pip install).
+
+**Hardening:** fresh installs get a small safe subset by default
+(`NoNewPrivileges=yes`, `PrivateTmp=true`, `MemoryMax=4G`,
+`TasksMax=512`; overridable via `IOWAP_DAEMON_MEMORY_MAX` /
+`IOWAP_DAEMON_TASKS_MAX`). Existing nodes are **never** switched over
+automatically: handlers that shell out to `sudo` (breaks under
+`NoNewPrivileges`) or share `/tmp` across units (breaks under
+`PrivateTmp`) need a per-handler compat check first — opt in with
+`IOWAP_HARDENING=1` on a re-run, or keep the legacy unit shape with
+`IOWAP_HARDENING=0`. `ProtectHome` is deliberately unset: handlers must
+be able to write under `$HOME` (workspace dirs, uploaded scripts).
+`MemoryMax`/`TasksMax` need cgroup v2; older systemd hosts ignore them
+with a journal warning.
+
+**Fleet check before touching any unit** — compare the `ExecStart`
+shape across nodes (`systemctl --user cat` on the file):
+
+```bash
+systemctl --user cat iowap-node-daemon.service | grep -i execstart
+```
+
+| ExecStart contains | Meaning |
+|---|---|
+| `.venv/bin/iowap-daemon` | current template — fine |
+| `.venv/bin/node-daemon` | stale pre-rebrand unit — dead (exit 203); re-run the installer on that host |
+| `python -m nodes.common.node_daemon` | hand-tuned unit (e.g. the felix-host node) — maintained manually, the installer does not manage it |
+
 ## What You Can Build
 
 A node is just a process that:
