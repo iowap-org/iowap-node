@@ -112,6 +112,24 @@ CAPABILITY_SCHEMA: dict[str, Any] = {
                     "max_parallel": {"type": "integer", "minimum": 1},
                     # T-247: admission points (default DEFAULT_COST when absent).
                     "cost": {"type": "integer", "minimum": 0},
+                    # T-241b: per-capability federation release flag —
+                    # node-declared intent ("open to federation"), no
+                    # claimable-semantics rework (release intent only).
+                    "federation": {"type": "boolean"},
+                    # T-243b: the two limit fields of the capability
+                    # description — the FedNode declares the target cluster
+                    # and the fair-use ceilings (T-119, unit: tasks) it
+                    # heartbeats to the server; no separate fed_grants model.
+                    "fed_limits": {
+                        "type": "object",
+                        "properties": {
+                            "max_rate_per_min": {"type": "integer", "minimum": 1},
+                            "max_daily": {"type": "integer", "minimum": 1},
+                            "max_parallel": {"type": "integer", "minimum": 1},
+                        },
+                        "additionalProperties": False,
+                    },
+                    "fed_target_cluster": {"type": "string", "minLength": 1},
                     "timeout": {"type": "integer", "minimum": 1},
                     "input_schema": {"type": "object"},
                     # T-045: bridge routing markers on composed (baked)
@@ -189,7 +207,7 @@ def validate_with_schema(data: dict[str, Any]) -> list[str]:
             if "name" not in entry or not isinstance(entry.get("name"), str) or not entry["name"].strip():
                 errors.append(f"{prefix}: 'name' is required and must be a non-empty string")
             # Check for unknown keys
-            allowed = {"name", "version", "type", "description", "input_schema", "auto_publish", "claimable", "handler", "max_parallel", "cost", "timeout", "routes", "long_run", "upload_modes", "result_path_hints", "config", "bridge", "bridge_name"}
+            allowed = {"name", "version", "type", "description", "input_schema", "auto_publish", "claimable", "handler", "max_parallel", "cost", "timeout", "routes", "long_run", "upload_modes", "result_path_hints", "config", "bridge", "bridge_name", "federation", "fed_limits", "fed_target_cluster"}
             extra = set(entry.keys()) - allowed
             if extra:
                 errors.append(f"{prefix}: unknown keys: {', '.join(sorted(extra))}")
@@ -209,6 +227,8 @@ def validate_with_schema(data: dict[str, Any]) -> list[str]:
                 ("long_run", bool),
                 ("bridge", bool),
                 ("bridge_name", str),
+                # T-241b: the federation release flag must be a boolean.
+                ("federation", bool),
             ]:
                 val = entry.get(key)
                 if val is not None and not isinstance(val, expected_type):
@@ -532,6 +552,55 @@ def _normalize_capability(
     # daemon's complete_by_script gate already reads cap["config"].
     if raw.get("config") is not None:
         cap["config"] = raw["config"]
+    # T-241b: forward the federation release flag when declared (bool is
+    # enforced here too — the fallback check may not run on every path).
+    if raw.get("federation") is not None:
+        if not isinstance(raw["federation"], bool):
+            raise CapabilityValidationError(
+                "'federation' must be a boolean",
+                file=file,
+                capability=name,
+            )
+        cap["federation"] = raw["federation"]
+    # T-243b: the two limit fields of the capability description. Strict
+    # shapes (schema mirrors them): fed_limits may carry ONLY the three
+    # fair-use keys with ints >= 1 (T-119, unit: tasks); fed_target_cluster
+    # a non-empty string. Absent keys stay absent (omit-falsy both here and
+    # in the heartbeat builder) so a plain worker capability's payload is
+    # byte-identical to what it was before the fed series.
+    fed_limits = raw.get("fed_limits")
+    if fed_limits is not None:
+        if not isinstance(fed_limits, dict):
+            raise CapabilityValidationError(
+                "'fed_limits' must be a mapping",
+                file=file,
+                capability=name,
+            )
+        for key in fed_limits:
+            if key not in ("max_rate_per_min", "max_daily", "max_parallel"):
+                raise CapabilityValidationError(
+                    f"'fed_limits': unknown key '{key}' (allowed:"
+                    " max_rate_per_min, max_daily, max_parallel)",
+                    file=file,
+                    capability=name,
+                )
+        for fkey, fval in fed_limits.items():
+            if not isinstance(fval, int) or isinstance(fval, bool) or fval < 1:
+                raise CapabilityValidationError(
+                    f"'fed_limits.{fkey}' must be an integer >= 1",
+                    file=file,
+                    capability=name,
+                )
+        cap["fed_limits"] = fed_limits
+    fed_target = raw.get("fed_target_cluster")
+    if fed_target is not None:
+        if not isinstance(fed_target, str) or not fed_target.strip():
+            raise CapabilityValidationError(
+                "'fed_target_cluster' must be a non-empty string",
+                file=file,
+                capability=name,
+            )
+        cap["fed_target_cluster"] = fed_target
     # T-247: forward the admission points cost only when declared —
     # undeclared capabilities cost DEFAULT_COST at admission time and the
     # heartbeat payload (whitelisted builder) stays unchanged.

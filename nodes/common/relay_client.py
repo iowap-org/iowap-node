@@ -922,6 +922,16 @@ class RelayClient:
             # so the flow planner knows valid ${ref.result.path} paths.
             if cap.get("result_path_hints"):
                 entry["result_path_hints"] = cap.get("result_path_hints")
+            # T-241b: the federation release flag — omit-falsy keeps the
+            # plain worker payload unchanged.
+            if cap.get("federation"):
+                entry["federation"] = True
+            # T-243b: the two limit fields of the capability description
+            # (the server derives its fed_exposures table from these).
+            if cap.get("fed_limits"):
+                entry["fed_limits"] = cap["fed_limits"]
+            if cap.get("fed_target_cluster"):
+                entry["fed_target_cluster"] = cap["fed_target_cluster"]
             cap_status.append(entry)
 
         queue_depth = sum(in_flight.values())
