@@ -10,10 +10,10 @@ from __future__ import annotations
 import html as html_mod
 import json
 import re as _re
-import sys
 
 import httpx
 
+from nodes.common.cli.json_contract import emit_json, fail, http_error_code
 from nodes.common.relay_client import RelayClient
 
 
@@ -71,28 +71,42 @@ def _cmd_docs(client: RelayClient, args) -> int:
         if args.name:
             resp = client._get_with_retry(f"/relay/v2/docs/{args.name}")
             if resp.status_code == 404:
-                print(f"Document '{args.name}' not found.", file=sys.stderr)
-                return 1
+                return fail(
+                    args,
+                    "not_found",
+                    f"Document '{args.name}' not found.",
+                    http_status=404,
+                )
             resp.raise_for_status()
             body = resp.text
             ctype = resp.headers.get("content-type", "")
             if "html" in ctype.lower() or body.lstrip().lower().startswith("<!doctype"):
-                print(_html_to_text(body))
+                text_out = _html_to_text(body)
+                if args.json:
+                    emit_json({"name": args.name, "content": text_out})
+                else:
+                    print(text_out)
             else:
                 # Server returned JSON with content/markdown, or raw text.
                 try:
                     data = resp.json()
                     if isinstance(data, dict):
-                        text = data.get("content") or data.get("markdown")
-                        if text:
-                            print(text)
+                        doc_text = data.get("content") or data.get("markdown")
+                        if doc_text:
+                            if args.json:
+                                emit_json({"name": args.name, "content": doc_text})
+                            else:
+                                print(doc_text)
                             return 0
                     if args.json:
-                        print(json.dumps(data, default=str))
+                        emit_json(data)
                         return 0
                     print(json.dumps(data, indent=2, default=str))
                 except (json.JSONDecodeError, ValueError):
-                    print(body)
+                    if args.json:
+                        emit_json({"name": args.name, "content": body})
+                    else:
+                        print(body)
             return 0
 
         # List all docs.
@@ -101,7 +115,7 @@ def _cmd_docs(client: RelayClient, args) -> int:
         data = resp.json()
         docs = data if isinstance(data, list) else data.get("docs", [])
         if args.json:
-            print(json.dumps(docs, default=str))
+            emit_json(docs)
             return 0
         print(f"Relay documentation ({len(docs)} pages):\n")
         for doc in docs:
@@ -115,8 +129,9 @@ def _cmd_docs(client: RelayClient, args) -> int:
             print()
         return 0
     except httpx.HTTPStatusError as exc:
-        print(
+        return fail(
+            args,
+            http_error_code(exc.response.status_code),
             f"docs request failed: {exc.response.status_code} {exc.response.text}",
-            file=sys.stderr,
+            http_status=exc.response.status_code,
         )
-        return 1

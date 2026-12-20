@@ -47,15 +47,19 @@ from nodes.common.node_config import (
     publish_profile,
     validate_profile,
 )
+from nodes.common.cli.json_contract import emit_json, fail
 from nodes.common.relay_client import RelayClient, _setup_logging
 
 
 def _cmd_capabilities_list(args) -> int:  # noqa: ARG001
     profiles = list_profiles()
+    active = current_profile_name()
+    if getattr(args, "json", False):
+        emit_json({"profiles": [p.stem for p in profiles], "active": active})
+        return 0
     if not profiles:
         print("(no profiles in %s)" % _nc.PROFILES_DIR)
         return 0
-    active = current_profile_name()
     for p in profiles:
         marker = "*" if active and (p.stem == active or p.name == active) else " "
         print(f"{marker} {p.stem}")
@@ -67,8 +71,7 @@ def _cmd_capabilities_validate(args) -> int:
     target = args.profile
     if target is None:
         if not _nc.ACTIVE_PATH.exists():
-            print("no active profile and no profile name given", file=sys.stderr)
-            return 1
+            return fail(args, "not_found", "no active profile and no profile name given")
         path = _nc.ACTIVE_PATH
         target = "active"
     else:
@@ -76,8 +79,24 @@ def _cmd_capabilities_validate(args) -> int:
     try:
         caps = validate_profile(path)
     except CapabilityValidationError as exc:
-        print(f"INVALID {target}: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", f"INVALID {target}: {exc}")
+    if getattr(args, "json", False):
+        emit_json({
+            "profile": target,
+            "capabilities": [
+                {
+                    "name": c["name"],
+                    "version": c["version"],
+                    "auto_publish": c["auto_publish"],
+                    "claimable": c["claimable"],
+                    "max_parallel": c["max_parallel"],
+                    "cost": _nc.capability_cost(c),
+                    "timeout": c["timeout"],
+                }
+                for c in caps
+            ],
+        })
+        return 0
     print(f"OK {target} ({len(caps)} capability{'ies' if len(caps) != 1 else ''})")
     for c in caps:
         print(f"  - {c['name']} v{c['version']} "
@@ -92,8 +111,7 @@ def _cmd_capabilities_publish(args) -> int:
     try:
         active = publish_profile(args.profile)
     except CapabilityValidationError as exc:
-        print(f"publish FAILED: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", f"publish FAILED: {exc}")
     # Best-effort SIGHUP to any running daemon. The SSE daemon writes
     # node-daemon.pid; the legacy polling daemon writes node-cli.pid —
     # both install SIGHUP handlers, so notify every live pid file
@@ -103,6 +121,13 @@ def _cmd_capabilities_publish(args) -> int:
     from nodes.common import poll_daemon as _pd
 
     pids = _nu.sighup_pid_files([_DAEMON_PID_PATH, _pd.PID_PATH])
+    if getattr(args, "json", False):
+        emit_json({
+            "profile": args.profile,
+            "published": active,
+            "signalled_pids": [int(p) for p in pids],
+        })
+        return 0
     if pids:
         print(f"published '{args.profile}' -> {active} (sent SIGHUP to pid {', '.join(str(p) for p in pids)})")
     else:
@@ -114,8 +139,7 @@ def _cmd_capabilities_diff(args) -> int:
     _setup_logging(args.log_level)
     if args.profile is None:
         if not _nc.ACTIVE_PATH.exists():
-            print("no active profile and no profile name given", file=sys.stderr)
-            return 1
+            return fail(args, "not_found", "no active profile and no profile name given")
         working_path = _nc.ACTIVE_PATH
         working_label = "active"
     else:
@@ -124,17 +148,18 @@ def _cmd_capabilities_diff(args) -> int:
     try:
         working = load_profile(working_path)
     except CapabilityValidationError as exc:
-        print(f"working profile invalid: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", f"working profile invalid: {exc}")
     if _nc.ACTIVE_PATH.exists():
         try:
             active = load_profile(_nc.ACTIVE_PATH)
         except CapabilityValidationError as exc:
-            print(f"active profile invalid: {exc}", file=sys.stderr)
-            return 1
+            return fail(args, "invalid_argument", f"active profile invalid: {exc}")
     else:
         active = []
     diff = diff_profiles(active, working)
+    if getattr(args, "json", False):
+        emit_json({"working": working_label, **diff})
+        return 0
     if not diff["added"] and not diff["removed"] and not diff["changed"]:
         print(f"no differences between active and {working_label}")
         return 0
@@ -160,8 +185,10 @@ def _print_cap_diff(old: dict[str, Any], new: dict[str, Any]) -> None:
 def _cmd_capabilities_current(args) -> int:  # noqa: ARG001
     name = current_profile_name()
     if name is None:
-        print("(no active profile set)")
-        return 1
+        return fail(args, "not_found", "(no active profile set)")
+    if getattr(args, "json", False):
+        emit_json({"profile": name})
+        return 0
     print(name)
     return 0
 
@@ -173,12 +200,11 @@ def _cmd_capabilities_server(client: RelayClient, args) -> int:
         resp.raise_for_status()
         data = resp.json()
     except Exception as exc:
-        print(f"failed to query server capabilities: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "network_error", f"failed to query server capabilities: {exc}")
 
     caps = data.get("capabilities", data) if isinstance(data, dict) else data
     if args.json:
-        print(json.dumps(caps, default=str))
+        emit_json(caps)
         return 0
     if not caps:
         print("(no capabilities registered on the server)")
@@ -210,16 +236,19 @@ def _cmd_capabilities_info(client: RelayClient, args) -> int:
     try:
         resp = client._get_with_retry(f"/relay/v2/discovery/capabilities/{args.name}")
         if resp.status_code == 404:
-            print(f"Capability '{args.name}' not found.")
-            return 1
+            return fail(
+                args,
+                "not_found",
+                f"Capability '{args.name}' not found.",
+                http_status=404,
+            )
         resp.raise_for_status()
         cap = resp.json()
     except Exception as exc:
-        print(f"failed to query capability: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "network_error", f"failed to query capability: {exc}")
 
     if args.json:
-        print(json.dumps(cap, default=str))
+        emit_json(cap)
         return 0
     print(f"Name:        {cap.get('name', '?')}")
     print(f"Type:        {cap.get('type', '-')}")
@@ -383,12 +412,10 @@ def _cmd_capabilities_create(args) -> int:
         # the stored script behind, exactly as the dashboard form does.
         script_path = Path(script)
         if not script_path.is_file():
-            print(f"script not found: {script}", file=sys.stderr)
-            return 1
+            return fail(args, "invalid_argument", f"script not found: {script}")
         ok, msg, stored = _dash.save_script(script_path.name, script_path.read_bytes())
         if not ok:
-            print(f"script upload FAILED: {msg}", file=sys.stderr)
-            return 1
+            return fail(args, "invalid_argument", f"script upload FAILED: {msg}")
         fields["command"] = fields.get("command") or json.dumps(_dash.script_command_argv(stored))
         summary_extra = {"script_uploaded": f"bridge/scripts/{stored}", "script_name": stored}
     else:
@@ -396,18 +423,18 @@ def _cmd_capabilities_create(args) -> int:
 
     merge_error = _merge_command_and_args(fields)
     if merge_error:
-        print(merge_error, file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", merge_error)
 
     ok, msg = _dash.create_provider(fields)
     if not ok:
-        print(f"create FAILED: {msg}", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", f"create FAILED: {msg}")
     summary = {**_entry_summary(msg), **summary_extra}
     publish_err = _publish_chain(args, msg, summary)
     if args.json:
-        print(json.dumps({"ok": True, **summary, **(publish_err or {})}))
-        return 1 if publish_err else 0
+        if publish_err:
+            return fail(args, "relay_error", f"publish FAILED: {publish_err['publish_error']}")
+        emit_json({"ok": True, **summary})
+        return 0
     _print_summary_line(f"created '{msg}' — ", summary)
     if publish_err:
         print(f"publish FAILED: {publish_err['publish_error']}", file=sys.stderr)
@@ -428,32 +455,29 @@ def _cmd_capabilities_update(args) -> int:
     _setup_logging(args.log_level)
     name = (args.name or "").strip()
     if not name:
-        print("update requires --name", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", "update requires --name")
     fields = _field_args(args)
     fields.pop("name", None)  # the routing key rides --name only
     merge_error = _merge_command_and_args(fields)
     if merge_error:
-        print(merge_error, file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", merge_error)
     publish_only = not fields
     if publish_only and not (args.publish or args.unpublish):
-        print(
+        return fail(
+            args,
+            "invalid_argument",
             "update requires at least one field or --publish/--unpublish",
-            file=sys.stderr,
         )
-        return 1
     if publish_only:
         # Pure allowlist toggle — the manual publish set (T-045: the
         # dashboard batch form is the UX, MCP/CLI stay per-call; NO
         # version bump — update_provider is never called).
         ok, msg = _dash.set_capability_published(name, bool(args.publish))
         if not ok:
-            print(f"publish FAILED: {msg}", file=sys.stderr)
-            return 1
+            return fail(args, "relay_error", f"publish FAILED: {msg}")
         summary = _entry_summary(name)
         if args.json:
-            print(json.dumps({"ok": True, **summary}))
+            emit_json({"ok": True, **summary})
             return 0
         verb = "published" if args.publish else "unpublished"
         _print_summary_line(f"{verb} — ", summary)
@@ -461,13 +485,14 @@ def _cmd_capabilities_update(args) -> int:
 
     ok, msg = _dash.update_provider(name, fields)
     if not ok:
-        print(f"update FAILED: {msg}", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", f"update FAILED: {msg}")
     summary = _entry_summary(name)
     publish_err = _publish_chain(args, name, summary)
     if args.json:
-        print(json.dumps({"ok": True, **summary, "update_message": msg, **(publish_err or {})}))
-        return 1 if publish_err else 0
+        if publish_err:
+            return fail(args, "relay_error", f"publish FAILED: {publish_err['publish_error']}")
+        emit_json({"ok": True, **summary, "update_message": msg})
+        return 0
     _print_summary_line(f"{msg} — ", summary)
     if publish_err:
         print(f"publish FAILED: {publish_err['publish_error']}", file=sys.stderr)
@@ -482,14 +507,12 @@ def _cmd_capabilities_delete(args) -> int:
     _setup_logging(args.log_level)
     name = (args.name or "").strip()
     if not name:
-        print("delete requires --name", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", "delete requires --name")
     ok, msg = _dash.delete_provider(name)
     if not ok:
-        print(f"delete FAILED: {msg}", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", f"delete FAILED: {msg}")
     if args.json:
-        print(json.dumps({"ok": True, "name": msg, "deleted": True}))
+        emit_json({"ok": True, "name": msg, "deleted": True})
         return 0
     print(f"deleted '{msg}'")
     return 0
@@ -510,21 +533,22 @@ def _cmd_capabilities_script_upload(args) -> int:
     name = (args.name or "").strip()
     if args.stdin:
         if not name:
-            print("--stdin requires --name (the filename, e.g. tool.bat)", file=sys.stderr)
-            return 1
+            return fail(
+                args,
+                "invalid_argument",
+                "--stdin requires --name (the filename, e.g. tool.bat)",
+            )
         filename = name
         content = sys.stdin.buffer.read()
     else:
         file_path = Path(args.file or "")
         if not file_path.is_file():
-            print(f"script not found: {args.file}", file=sys.stderr)
-            return 1
+            return fail(args, "invalid_argument", f"script not found: {args.file}")
         filename = name or file_path.name
         content = file_path.read_bytes()
     ok, msg, stored = _dash.save_script(filename, content)
     if not ok:
-        print(f"script upload FAILED: {msg}", file=sys.stderr)
-        return 1
+        return fail(args, "invalid_argument", f"script upload FAILED: {msg}")
     result = {
         "ok": True,
         "stored": f"bridge/scripts/{stored}",
@@ -533,7 +557,7 @@ def _cmd_capabilities_script_upload(args) -> int:
         "command": _dash.script_command_argv(stored),
     }
     if args.json:
-        print(json.dumps(result))
+        emit_json(result)
         return 0
     print(f"stored '{result['stored']}'")
     print(f"name: {result['name']}")

@@ -240,8 +240,7 @@ def test_relay_discover_prints_not_found(
         "nodes.common.relay_client._probe_mdns_services", return_value={}
     ):
         assert _cmd_relay_discover(ns) == 1
-    out = capsys.readouterr().out
-    assert "not found" in out.lower()
+    assert "not found" in capsys.readouterr().err.lower()
 
 
 # ------------------------------------------------------------ parser wiring

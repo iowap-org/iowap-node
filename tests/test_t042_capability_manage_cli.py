@@ -112,7 +112,7 @@ def test_create_json_output_is_machine_readable(dash_env, capsys):
     rc = cli_capabilities._cmd_capabilities_create(args)
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload == {"ok": True, "name": "b.cap", "version": "1.0.0", "published": False}
 
 
@@ -188,7 +188,7 @@ def test_create_with_script_upload_prefills_default_argv(dash_env, tmp_path, cap
     rc = cli_capabilities._cmd_capabilities_create(args)
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload["script_uploaded"] == "bridge/scripts/tool.bat"
     entry = _providers(dash_env)[0]
     assert entry["command"] == ["cmd", "/c", "scripts\\tool.bat"]
@@ -246,7 +246,7 @@ def test_update_json_carries_version_and_publish_state(dash_env, capsys):
     )
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload["ok"] is True
     assert payload["name"] == "a.cap"
     assert payload["version"] == "1.0.1"
@@ -294,7 +294,7 @@ def test_update_publish_with_fields_bumps_and_publishes(dash_env, capsys):
     )
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload["published"] is True
     assert "a.cap" in _allowlist(dash_env)
     assert _providers(dash_env)[0]["version"] == "1.0.1"  # the edit bumped
@@ -309,7 +309,7 @@ def test_update_publish_only_toggles_allowlist_without_bump(dash_env, capsys):
     )
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload["published"] is True
     assert payload["version"] == "1.0.0"  # pure toggle — no edit, no bump
     assert "a.cap" in _allowlist(dash_env)
@@ -379,7 +379,8 @@ def test_delete_json_shape(dash_env, capsys):
 
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == {
-        "ok": True, "name": "a.cap", "deleted": True,
+        "v": 1, "ok": True,
+        "data": {"ok": True, "name": "a.cap", "deleted": True},
     }
 
 
@@ -421,7 +422,7 @@ def test_script_upload_file_json_shape(dash_env, tmp_path, capsys):
     )
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload == {
         "ok": True,
         "stored": "bridge/scripts/hello.bat",
@@ -438,7 +439,7 @@ def test_script_upload_stdin_happy(dash_env, capsys, monkeypatch):
     )
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload["stored"] == "bridge/scripts/run.cmd"
     assert payload["command"] == ["cmd", "/c", "scripts\\run.cmd"]
     assert (dash_workspace(dash_env) / "bridge" / "scripts" / "run.cmd").read_bytes() == b"echo stdin"
@@ -482,7 +483,7 @@ def test_script_upload_reupload_overwrites_unversioned_file(dash_env, tmp_path, 
     rc = cli_capabilities._cmd_capabilities_script_upload(_args(file=str(script), json=True))
 
     assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
+    payload = json.loads(capsys.readouterr().out)["data"]
     assert payload["stored_name"] == "again.sh"
     scripts = dash_workspace(dash_env) / "bridge" / "scripts"
     assert {p.name for p in scripts.iterdir()} == {"again.sh"}

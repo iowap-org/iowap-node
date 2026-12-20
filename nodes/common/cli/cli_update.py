@@ -9,9 +9,9 @@ run — the toolkit upgrade targets its own venv and needs no service restart
 
 from __future__ import annotations
 
-import json
 
 from nodes.common.node_utils import apply_updates, check_updates
+from nodes.common.cli.json_contract import emit_json, fail
 from nodes.common.relay_client import _setup_logging
 
 
@@ -24,7 +24,9 @@ def _cmd_update_check(args) -> int:
     _setup_logging("ERROR" if args.json else args.log_level)
     info = check_updates(source=getattr(args, "source", None), include_mcp=True)
     if args.json:
-        print(json.dumps(info, default=str))
+        if info.get("error"):
+            return fail(args, "network_error", str(info["error"]))
+        emit_json(info)
         return 0
     mcp = info.get("mcp") or {}
     print(f"Local version:  {info.get('local_version') or '-'}")
@@ -55,8 +57,10 @@ def _cmd_update_apply(args) -> int:
         restart_command=args.restart_command,
     )
     if args.json:
-        print(json.dumps(result, default=str))
-        return 0 if result.get("success") else 1
+        if result.get("success"):
+            emit_json(result)
+            return 0
+        return fail(args, "internal_error", result.get("message") or "update apply failed")
     node = result.get("node") or {}
     mcp = result.get("mcp") or {}
     print(f"Node: {'->'.join(filter(None, [node.get('before'), node.get('after')])) or result.get('message')}")

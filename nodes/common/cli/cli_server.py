@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from nodes.common import node_utils
+from nodes.common.cli.json_contract import emit_json, fail
 from nodes.common.node_utils import load_json, save_meta, save_token
 from nodes.common.relay_client import _parse_prometheus_gauges
 
@@ -177,15 +178,14 @@ def _cmd_node_register(args) -> int:
         args.server, name=args.name, force=args.force, timeout=args.timeout
     )
     if not result.get("ok"):
-        print(result.get("error") or "registration failed", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", result.get("error") or "registration failed")
 
     node_id = result["node_id"]
     name = result["node_name"]
     base_url = result["base_url"]
 
     if args.json:
-        print(json.dumps({
+        emit_json({
             "ok": True,
             "node_id": node_id,
             "node_name": name,
@@ -194,7 +194,7 @@ def _cmd_node_register(args) -> int:
             "capabilities": [],
             "base_url": base_url,
             "status": result.get("status", "pending"),
-        }, default=str))
+        })
         return 0
 
     print(f"✅ Node registered: {name} (ID={node_id})")
@@ -255,8 +255,11 @@ def probe_server_endpoint(
     return result
 
 
-def resolve_server(server: str | None, as_json: bool = False) -> str | None:
-    """Resolve the server argument: arg → config file / node state → error."""
+NO_SERVER_MESSAGE = "no server given and no base_url in relay_config.json or node state"
+
+
+def resolve_server(server: str | None) -> str | None:
+    """Resolve the server argument: arg → config file / node state → None."""
     if server:
         return normalize_base_url(server)
     cfg = load_json(node_utils.CONFIG_PATH, default={}) or {}
@@ -266,11 +269,6 @@ def resolve_server(server: str | None, as_json: bool = False) -> str | None:
         base = meta.get("base_url")
     if base:
         return str(base).rstrip("/")
-    msg = "no server given and no base_url in relay_config.json or node state"
-    if as_json:
-        print(json.dumps({"ok": False, "error": msg}))
-    else:
-        print(msg, file=sys.stderr)
     return None
 
 
@@ -283,13 +281,15 @@ def _fmt_num(val: Any) -> str:
 
 def _cmd_server_health(args) -> int:
     """node-cli server health [server] — one-shot server status probe."""
-    base_url = resolve_server(args.server, getattr(args, "json", False))
+    base_url = resolve_server(args.server)
     if base_url is None:
-        return 1
+        return fail(args, "invalid_argument", NO_SERVER_MESSAGE)
     data = probe_server_endpoint(base_url)
     if args.json:
-        print(json.dumps(data, default=str))
-        return 0 if data["ok"] else 1
+        if data["ok"]:
+            emit_json(data)
+            return 0
+        return fail(args, "network_error", f"server unreachable: {data['error']}")
     if not data["ok"]:
         print(f"❌ Server unreachable: {data['error']}", file=sys.stderr)
         return 1
@@ -311,19 +311,14 @@ def _cmd_server_health(args) -> int:
 
 def _cmd_server_metrics(args) -> int:
     """node-cli server metrics [server] — merged probe dict, Prometheus fields."""
-    base_url = resolve_server(args.server, getattr(args, "json", False))
+    base_url = resolve_server(args.server)
     if base_url is None:
-        return 1
+        return fail(args, "invalid_argument", NO_SERVER_MESSAGE)
     data = probe_server_endpoint(base_url)
     if not data["ok"]:
-        msg = f"server unreachable: {data['error']}"
-        if args.json:
-            print(json.dumps({"ok": False, "error": msg}))
-        else:
-            print(f"❌ {msg}", file=sys.stderr)
-        return 1
+        return fail(args, "network_error", f"server unreachable: {data['error']}")
     if args.json:
-        print(json.dumps(data, default=str))
+        emit_json(data)
         return 0
     print(f"Server metrics ({base_url}):")
     for key in sorted(data):

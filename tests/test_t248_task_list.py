@@ -131,7 +131,7 @@ def test_cmd_task_list_json_prints_full_response(capsys):
     rc = cli_task._cmd_task_list(_mk_client(payload), _args(json=True))
     out = capsys.readouterr().out
     assert rc == 0
-    assert json.loads(out) == payload
+    assert json.loads(out) == {"v": 1, "ok": True, "data": payload}
 
 
 def test_cmd_task_list_human_row_contains_id_status_and_owner(capsys):

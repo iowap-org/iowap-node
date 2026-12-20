@@ -216,7 +216,7 @@ def test_cli_link_json_output_is_the_pure_response(capsys: pytest.CaptureFixture
     out = capsys.readouterr().out
 
     assert rc == 0
-    assert json.loads(out) == _LINK_RESULT
+    assert json.loads(out) == {"v": 1, "ok": True, "data": _LINK_RESULT}
 
 
 def test_cli_link_forwards_ttl_and_cap(capsys: pytest.CaptureFixture) -> None:

@@ -8,7 +8,6 @@ server themselves.
 
 from __future__ import annotations
 
-import json
 
 from nodes.common.node_utils import (
     _mcp_block,
@@ -16,6 +15,7 @@ from nodes.common.node_utils import (
     install_mcp_toolkit,
     resolve_mcp_install,
 )
+from nodes.common.cli.json_contract import emit_json, fail
 from nodes.common.relay_client import _setup_logging
 
 MCP_VENV_ENV = "IOWAP_MCP_VENV"
@@ -32,8 +32,10 @@ def _cmd_mcp_install(args) -> int:
     _setup_logging("ERROR" if args.json else args.log_level)
     result = install_mcp_toolkit(venv_path=args.venv)
     if args.json:
-        print(json.dumps(result, default=str))
-        return 0 if result.get("success") else 1
+        if result.get("success"):
+            emit_json(result)
+            return 0
+        return fail(args, "internal_error", result.get("message") or "mcp install failed")
     print(f"Venv:    {result['venv']}")
     print(f"Binary:  {result['binary'] or '-'}")
     print(f"Version: {result.get('version') or '-'}"
@@ -59,7 +61,7 @@ def _cmd_mcp_status(args) -> int:
         "pypi_error": pypi["error"],
     }
     if args.json:
-        print(json.dumps(out, default=str))
+        emit_json(out)
         return 0
     if block.get("installed"):
         print(f"Installed: {block.get('local_version')} in {block.get('venv') or '?'}")
