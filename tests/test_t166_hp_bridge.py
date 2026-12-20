@@ -155,7 +155,7 @@ def test_put_bridge_happy_path_via_fake_client(
     assert args[2] == f"http://127.0.0.1:9123/transfer/{transfer_id}"  # upstream
     assert kwargs["ttl_seconds"] == 3600
     assert kwargs["channel_id"] == transfer_id
-    assert kwargs["description"] == "iowap ephemeral file serve (T-166)"
+    assert kwargs["description"] == "iowap ephemeral file serve"
     # Staged: echte Bytes, Quelle weg (Move-Semantik F5), F6-Manifest exakt.
     staged = serve_dir / transfer_id
     assert staged.read_bytes() == payload

@@ -308,7 +308,7 @@ def cmd_put(
                 upstream,
                 ttl_seconds=3600,
                 channel_id=transfer_id,
-                description="iowap ephemeral file serve (T-166)",
+                description="iowap ephemeral file serve",
             )
         except httpx.HTTPError as exc:
             # No stale left-over without a route (F6): staged file + manifest gone.
