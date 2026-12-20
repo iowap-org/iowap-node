@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic test data only — token hashes and fake Bearer headers, no real credentials"
+paths = [
+  '''tests/fixtures/agent_tokens/agents\.json''',
+  '''tests/test_t017_onboarding\.py''',
+]
