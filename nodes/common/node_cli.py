@@ -319,7 +319,7 @@ def _add_capability_field_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--artifacts-glob", default=None, help="Glob of artifacts the run may emit.")
     parser.add_argument(
         "--workspace", default=None,
-        help="Workspace-relative subdir the exec runs in (default: auto 'bridge' for scripts/… commands, T-054).",
+        help="Workspace-relative subdir the exec runs in (default: auto 'bridge' for scripts/… commands).",
     )
     parser.add_argument(
         "--version", default=None, help="Entry version X.Y.Z (default 1.0.0; update auto-bumps unless set)."
@@ -369,7 +369,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--task",
         required=False,
         default=None,
-        help="Task ID of the stage (default: RELAY_TASK_ID env, T-179).",
+        help="Task ID of the stage (default: RELAY_TASK_ID env).",
     )
     p_complete.add_argument(
         "--result-file",
@@ -414,7 +414,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_wait.add_argument("--interval", type=int, default=5, help="Poll interval in seconds (default: 5).")
     p_wait.set_defaults(func=with_client(cli_task._cmd_task_wait))
 
-    p_note = p_task_sub.add_parser("note", help="Append a free-form note to a task (T-052 mini-chat).")
+    p_note = p_task_sub.add_parser("note", help="Append a free-form note to a task.")
     p_note.add_argument("task_id", help="Task ID to add a note to.")
     p_note.add_argument("message", help="Note text (1..2000 characters).")
     p_note.set_defaults(func=with_client(cli_task._cmd_task_note))
@@ -499,7 +499,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_create = p_caps_sub.add_parser(
         "create", help="Create one workspace capability (dashboard store)."
     )
-    p_create.add_argument("--name", required=True, help="Capability name (T-042: dashboard name regex).")
+    p_create.add_argument("--name", required=True, help="Capability name (dashboard name regex).")
     _add_capability_field_args(p_create)
     p_create.add_argument(
         "--publish", action="store_true",
@@ -668,7 +668,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_relay_discover.set_defaults(func=_cmd_relay_discover)
 
     # T-136: route register/unregister/list — temp bridge route management
-    p_route = sub.add_parser("route", help="Manage temporary bridge routes (T-136).")
+    p_route = sub.add_parser("route", help="Manage temporary bridge routes.")
     p_route_sub = p_route.add_subparsers(dest="route_command", required=True, metavar="<action>")
 
     p_route_register = p_route_sub.add_parser("register", help="Register a temporary bridge route.")
@@ -690,7 +690,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
     # T-153: bridge upload/download — stream large files via temp bridge routes
     p_bridge = sub.add_parser(
-        "bridge", help="Upload/download large files via a temp bridge route (T-129/T-153)."
+        "bridge", help="Upload/download large files via a temp bridge route."
     )
     p_bridge_sub = p_bridge.add_subparsers(dest="bridge_command", required=True, metavar="<action>")
 
@@ -739,7 +739,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     # T-164: file send/get — generic transfer-ladder wrapper.
     p_file = sub.add_parser(
         "file",
-        help="Send/get files via the generic transfer ladder (T-164).",
+        help="Send/get files via the generic transfer ladder.",
     )
     p_file_sub = p_file.add_subparsers(dest="file_command", required=True, metavar="<action>")
 
@@ -791,7 +791,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     # contract); token/ladder/envelope negotiation stays in the CLI
     # process.
     p_hp = sub.add_parser(
-        "hp", help="Handler primitives for handler scripts (T-179)."
+        "hp", help="Handler primitives for handler scripts."
     )
     p_hp_sub = p_hp.add_subparsers(dest="hp_cmd", required=True, metavar="<action>")
 
