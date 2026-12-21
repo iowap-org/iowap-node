@@ -489,7 +489,7 @@ def test_validate_output_lists_cost(relay_home, monkeypatch, capsys):
         encoding="utf-8",
     )
     rc = cli_capabilities._cmd_capabilities_validate(
-        argparse.Namespace(profile="t247", log_level="error")
+        argparse.Namespace(profile="t247", log_level="error", json=False)
     )
     out = capsys.readouterr().out
     assert rc == 0

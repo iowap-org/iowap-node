@@ -9,9 +9,8 @@ dependency.
 
 from __future__ import annotations
 
-import json
-import sys
 
+from nodes.common.cli.json_contract import emit_json, fail
 from nodes.common.relay_client import RelayClient
 
 
@@ -27,11 +26,10 @@ def _cmd_route_register(client: RelayClient, args) -> int:
             description=args.description or "",
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"failed to register route: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", f"failed to register route: {exc}")
 
     if args.json:
-        print(json.dumps(result, default=str))
+        emit_json(result)
         return 0
     print("✅ Temp route registered")
     print(f"   Path:        {result.get('path')}")
@@ -46,11 +44,10 @@ def _cmd_route_unregister(client: RelayClient, args) -> int:
     try:
         client.unregister_temp_route(path=args.path, method=args.method)
     except Exception as exc:  # noqa: BLE001
-        print(f"failed to unregister route: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", f"failed to unregister route: {exc}")
 
     if args.json:
-        print(json.dumps({"status": "deleted", "path": args.path, "method": args.method}))
+        emit_json({"status": "deleted", "path": args.path, "method": args.method})
         return 0
     print("✅ Temp route deleted")
     print(f"   Path:   {args.path}")
@@ -63,11 +60,10 @@ def _cmd_route_list(client: RelayClient, args) -> int:
     try:
         routes = client.list_temp_routes()
     except Exception as exc:  # noqa: BLE001
-        print(f"failed to list routes: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", f"failed to list routes: {exc}")
 
     if args.json:
-        print(json.dumps(routes, default=str))
+        emit_json(routes)
         return 0
 
     if not routes:

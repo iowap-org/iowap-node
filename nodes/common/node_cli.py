@@ -104,13 +104,20 @@ from nodes.common.cli import (
     cli_capabilities,
     cli_docs,
     cli_file,
-    cli_hp,  # T-179: handler primitives (hp put/get) — subcommand registration below
-    cli_mcp,  # T-230: toolkit install/status (client-neutral)
+    cli_hp,  # handler primitives (hp put/get) — subcommand registration below
+    cli_mcp,  # toolkit install/status (client-neutral)
     cli_node,
     cli_route,
     cli_server,
     cli_task,
     cli_update,
+)
+from nodes.common.cli.json_contract import (
+    CliError,
+    CliUsageError,
+    emit_error,
+    emit_json,
+    fail,
 )
 from nodes.common.relay_client import (  # noqa: F401
     RelayClient,
@@ -168,7 +175,7 @@ def _cmd_heartbeat(client: RelayClient, args: argparse.Namespace) -> int:
     caps = load_active_profile()
     hb = client.heartbeat(caps, {})
     if args.json:
-        print(json.dumps(hb, default=str))
+        emit_json(hb)
         return 0
     print(json.dumps(hb, indent=2, default=str))
     return 0
@@ -178,11 +185,14 @@ def _cmd_heartbeat(client: RelayClient, args: argparse.Namespace) -> int:
 def _cmd_claim(client: RelayClient, args: argparse.Namespace) -> int:
     stage = client.claim(args.capability)
     if stage is None:
-        print(json.dumps({"claimed": False}))
+        if args.json:
+            emit_json({"claimed": False})
+        else:
+            print(json.dumps({"claimed": False}))
         return 0
     result = {"claimed": True, "stage": stage}
     if args.json:
-        print(json.dumps(result, default=str))
+        emit_json(result)
         return 0
     print(json.dumps(result, indent=2, default=str))
     cd = stage.get("capability_details")
@@ -209,23 +219,21 @@ def _cmd_complete(client: RelayClient, args: argparse.Namespace) -> int:
     task_id = getattr(args, "task", None) or os.environ.get("RELAY_TASK_ID")
     stage_id = args.stage_id or os.environ.get("RELAY_STAGE_ID")
     if not task_id or not stage_id:
-        print(
+        return fail(
+            args,
+            "invalid_argument",
             "complete: no --task/--task-id and no RELAY_TASK_ID/"
             "RELAY_STAGE_ID in env",
-            file=sys.stderr,
         )
-        return 1
     if not Path(args.result_file).exists():
-        print(f"result file not found: {args.result_file}", file=sys.stderr)
-        return 2
+        return fail(args, "invalid_argument", f"result file not found: {args.result_file}", 2)
     try:
         result = json.loads(Path(args.result_file).read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        print(f"result file is not valid JSON: {exc}", file=sys.stderr)
-        return 2
+        return fail(args, "invalid_argument", f"result file is not valid JSON: {exc}", 2)
     resp = client.complete(task_id, stage_id, result)
     if args.json:
-        print(json.dumps(resp, default=str))
+        emit_json(resp)
         return 0
     print(json.dumps(resp, indent=2, default=str))
     return 0
@@ -247,13 +255,14 @@ def _cmd_complete(client: RelayClient, args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     if not STATUS_PATH.exists():
-        print("(no status file — daemon not started yet)")
-        return 1
+        return fail(args, "not_found", "(no status file — daemon not started yet)")
     try:
         data = json.loads(STATUS_PATH.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        print(f"status file is not valid JSON: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "internal_error", f"status file is not valid JSON: {exc}")
+    if getattr(args, "json", False):
+        emit_json(data)
+        return 0
     print(json.dumps(data, indent=2, default=str))
     return 0
 
@@ -270,8 +279,10 @@ def _cmd_reload(args: argparse.Namespace) -> int:
 
     pids = _nu.sighup_pid_files([_nd.PID_PATH, _pd.PID_PATH])
     if not pids:
-        print("daemon not running", file=sys.stderr)
-        return 1
+        return fail(args, "not_found", "daemon not running")
+    if getattr(args, "json", False):
+        emit_json({"signalled_pids": [int(p) for p in pids]})
+        return 0
     print(f"SIGHUP sent to daemon (pid {', '.join(str(p) for p in pids)})")
     return 0
 
@@ -336,8 +347,48 @@ def _add_capability_field_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--health-url", default=None, help="http type: health probe URL.")
 
 
+class CliParser(argparse.ArgumentParser):
+    """ArgumentParser whose usage errors surface as CliUsageError.
+
+    Subparsers created through ``add_subparsers()`` inherit this class, so
+    every level reports a usage error the same way; ``main()`` turns it into
+    the JSON error envelope in ``--json`` mode or the classic argparse
+    message on stderr otherwise.
+    """
+
+    def error(self, message):  # noqa: D401 — argparse hook
+        raise CliUsageError(message, usage=self.format_usage(), prog=self.prog)
+
+
+def _install_global_flags(parser: argparse.ArgumentParser) -> None:
+    """Accept --json / --log-level before AND after any subcommand.
+
+    argparse only knows the root-level options before the subcommand. Each
+    subparser gets the same two flags with ``default=argparse.SUPPRESS`` so
+    a flag given before the subcommand still wins unless repeated later.
+    """
+    for action in parser._actions:
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        for sub in action.choices.values():
+            if not any("--json" in a.option_strings for a in sub._actions):
+                sub.add_argument(
+                    "--json",
+                    action="store_true",
+                    default=argparse.SUPPRESS,
+                    help="Output JSON (schema v1 envelope) instead of formatted text.",
+                )
+            if not any("--log-level" in a.option_strings for a in sub._actions):
+                sub.add_argument(
+                    "--log-level",
+                    default=argparse.SUPPRESS,
+                    help="Log level (DEBUG/INFO/WARNING/ERROR).",
+                )
+            _install_global_flags(sub)
+
+
 def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = CliParser(
         prog=prog or _parser_prog(),
         description="Generic capability-driven CLI for IOWAP.",
     )
@@ -953,6 +1004,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     # mcp (T-230): toolkit install/status — client-neutral admin surface
     cli_mcp.build_parser(sub)
 
+    _install_global_flags(parser)
     return parser
 
 
@@ -961,8 +1013,20 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 # ---------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    # Needed before parsing: a usage error must still answer in JSON when
+    # the caller asked for --json (the parsed Namespace does not exist yet).
+    json_requested = "--json" in args_list
     parser = build_parser()
-    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    try:
+        args = parser.parse_args(args_list)
+    except CliUsageError as exc:
+        print(exc.usage, end="", file=sys.stderr)
+        print(f"{exc.prog}: error: {exc.message}", file=sys.stderr)
+        if json_requested:
+            emit_error("invalid_argument", exc.message)
+            return 2
+        raise SystemExit(2) from None
     try:
         # T-226: every invocation records its own absolute path as the
         # top-level node_cli_path stamp in the active profile — consumers
@@ -972,16 +1036,48 @@ def main(argv: list[str] | None = None) -> int:
 
         ensure_node_cli_stamp()
         return int(args.func(args))
+    except CliError as exc:
+        if getattr(args, "json", False):
+            emit_error(
+                exc.err_code,
+                exc.message,
+                hint=exc.hint,
+                http_status=exc.http_status,
+            )
+        else:
+            print(exc.message, file=sys.stderr)
+            if exc.hint:
+                print(f"hint: {exc.hint}", file=sys.stderr)
+        return exc.exit_code
+    except CliUsageError as exc:
+        print(exc.usage, end="", file=sys.stderr)
+        print(f"{exc.prog}: error: {exc.message}", file=sys.stderr)
+        if getattr(args, "json", False):
+            emit_error("invalid_argument", exc.message)
+        return 2
     except SystemExit as exc:
         if exc.code is None:
             return 0
-        print(exc, file=sys.stderr)
-        return int(exc.code) if isinstance(exc.code, int) else 1
+        if isinstance(exc.code, int):
+            return int(exc.code)
+        if getattr(args, "json", False):
+            emit_error("invalid_argument", str(exc))
+        else:
+            print(exc, file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
     except httpx.HTTPError as exc:
-        print(f"network error: {exc}", file=sys.stderr)
+        if getattr(args, "json", False):
+            emit_error("network_error", f"network error: {exc}")
+        else:
+            print(f"network error: {exc}", file=sys.stderr)
         return 1
+    except Exception as exc:  # noqa: BLE001 — JSON mode keeps stdout parseable
+        if getattr(args, "json", False):
+            emit_error("internal_error", f"{type(exc).__name__}: {exc}")
+            return 1
+        raise
 
 
 if __name__ == "__main__":

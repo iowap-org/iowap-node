@@ -293,7 +293,7 @@ def test_cli_check_json(monkeypatch, capsys):
         argparse.Namespace(json=True, log_level="ERROR", source=None)
     )
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["data"]
     assert out["update_available"] is True
     assert out["mcp"] == {"installed": False, "discovered": False}
 
@@ -314,7 +314,7 @@ def test_cli_apply_json(monkeypatch, capsys):
     # T-229 semantic change: an apply with nothing to update is a clean
     # no-op success (rc 0) — cron-friendly, like `check` reporting 'up to date'.
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["data"]
     assert "already up to date" in out["message"]
     # toolkit ABSENT is data, not a skip: include_mcp=True reports it.
     assert out["mcp"] == {"installed": False}
@@ -340,7 +340,7 @@ def test_cli_check_github_fallback_note(monkeypatch, capsys):
         argparse.Namespace(json=True, log_level="ERROR", source="auto")
     )
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["data"]
     assert out["source"] == "github" and out["pypi_error"].startswith("PyPI lookup failed")
 
 
@@ -467,7 +467,7 @@ def test_apply_cli_restart_command_flag(monkeypatch, capsys, tmp_path):
         restart_command="/bin/true {unit}", source="github", no_mcp=True,
     ))
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["data"]
     # T-229: the restart hook lives in the node block (source=github path).
     assert out["node"]["restarted"] is True
     assert out["node"]["source"] == "github"

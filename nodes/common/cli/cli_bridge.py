@@ -16,7 +16,6 @@ in the facade.
 from __future__ import annotations
 
 import base64
-import json
 import sys
 import time
 from pathlib import Path
@@ -24,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from nodes.common.cli.json_contract import CliError, emit_json, fail
 from nodes.common.relay_client import RelayClient
 
 # Chunk size for streaming upload/download (64 KB, same as the storage
@@ -85,8 +85,7 @@ def _wait_for_result(client: RelayClient, task_id: str, interval: int) -> dict[s
 def _bearer(client: RelayClient) -> dict[str, str]:
     """Authorization header for reaching the caller-authenticated bridge route."""
     if not client.token:
-        print("no runtime token available", file=sys.stderr)
-        raise SystemExit(1)
+        raise CliError("auth_error", "no runtime token available")
     return {"Authorization": f"Bearer {client.token}"}
 
 
@@ -98,8 +97,7 @@ def _bearer(client: RelayClient) -> dict[str, str]:
 def _cmd_bridge_upload(client: RelayClient, args) -> int:
     file_path = Path(args.file)
     if not file_path.is_file():
-        print(f"file not found: {file_path}", file=sys.stderr)
-        return 2
+        return fail(args, "invalid_argument", f"file not found: {file_path}", 2)
 
     # Choose the bridge task to open the channel: storage or backup.
     if args.backup:
@@ -120,17 +118,15 @@ def _cmd_bridge_upload(client: RelayClient, args) -> int:
                                      priority=args.priority)
     task_id = resp.get("task_id") or resp.get("id")
     if not task_id:
-        print(f"no task_id in submit response: {resp}", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", f"no task_id in submit response: {resp}")
 
     result = _wait_for_result(client, str(task_id), args.interval)
     if result is None:
-        return 1
+        return fail(args, "relay_error", f"bridge channel task {task_id} did not complete")
 
     url = result.get("upload_url")
     if not url:
-        print(f"no upload_url in result: {result}", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", f"no upload_url in result: {result}")
 
     # Stream the file chunkwise to the bridge URL (relay proxies it).
     # T-162: send the original filename so the storage node preserves it
@@ -144,18 +140,20 @@ def _cmd_bridge_upload(client: RelayClient, args) -> int:
         ) as r:
             r.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        print(f"bridge upload failed ({exc.response.status_code}): "
-              f"{exc.response.text}", file=sys.stderr)
-        return 1
+        return fail(
+            args,
+            "relay_error",
+            f"bridge upload failed ({exc.response.status_code}): {exc.response.text}",
+            http_status=exc.response.status_code,
+        )
     except httpx.HTTPError as exc:
-        print(f"bridge upload failed: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "network_error", f"bridge upload failed: {exc}")
 
     if args.json:
-        print(json.dumps({"status": "uploaded", "path": str(file_path),
-                          "size_bytes": file_path.stat().st_size,
-                          "channel_id": result.get("channel_id"),
-                          "backup_id": result.get("backup_id")}, default=str))
+        emit_json({"status": "uploaded", "path": str(file_path),
+                   "size_bytes": file_path.stat().st_size,
+                   "channel_id": result.get("channel_id"),
+                   "backup_id": result.get("backup_id")})
     else:
         tag = result.get("backup_id") or result.get("channel_id") or ""
         suffix = f" ({tag})" if tag else ""
@@ -176,19 +174,22 @@ def _cmd_bridge_download(client: RelayClient, args) -> int:
         capability = "storage.download_channel"
         payload = {"channel_id": args.channel}
     else:
-        print("bridge download requires --channel <id> or --backup <id>", file=sys.stderr)
-        return 2
+        return fail(
+            args,
+            "invalid_argument",
+            "bridge download requires --channel <id> or --backup <id>",
+            2,
+        )
 
     resp = client.submit_simple_task(capability, payload, name=args.name or "",
                                      priority=args.priority)
     task_id = resp.get("task_id") or resp.get("id")
     if not task_id:
-        print(f"no task_id in submit response: {resp}", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", f"no task_id in submit response: {resp}")
 
     result = _wait_for_result(client, str(task_id), args.interval)
     if result is None:
-        return 1
+        return fail(args, "relay_error", f"bridge channel task {task_id} did not complete")
 
     out_path = args.output
     # NOTE: when out_path is None we do NOT derive a default here — the
@@ -211,19 +212,17 @@ def _cmd_bridge_download(client: RelayClient, args) -> int:
         try:
             out_path.write_bytes(base64.b64decode(result["data_base64"]))
         except Exception as exc:  # noqa: BLE001
-            print(f"failed to write inline data: {exc}", file=sys.stderr)
-            return 1
+            return fail(args, "internal_error", f"failed to write inline data: {exc}")
         if args.json:
-            print(json.dumps({"status": "downloaded", "path": str(out_path),
-                              "size_bytes": out_path.stat().st_size}, default=str))
+            emit_json({"status": "downloaded", "path": str(out_path),
+                       "size_bytes": out_path.stat().st_size})
         else:
             print(f"✅ Downloaded {out_path.stat().st_size} bytes to {out_path}")
         return 0
 
     url = result.get("download_url")
     if not url:
-        print(f"no download_url in result: {result}", file=sys.stderr)
-        return 1
+        return fail(args, "relay_error", f"no download_url in result: {result}")
 
     # Stream the response chunkwise to the output file. When no --output
     # was given, restore the original filename (T-162): prefer the backup
@@ -249,16 +248,18 @@ def _cmd_bridge_download(client: RelayClient, args) -> int:
                     f.write(chunk)
                     total += len(chunk)
     except httpx.HTTPStatusError as exc:
-        print(f"bridge download failed ({exc.response.status_code}): "
-              f"{exc.response.text}", file=sys.stderr)
-        return 1
+        return fail(
+            args,
+            "relay_error",
+            f"bridge download failed ({exc.response.status_code}): {exc.response.text}",
+            http_status=exc.response.status_code,
+        )
     except httpx.HTTPError as exc:
-        print(f"bridge download failed: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "network_error", f"bridge download failed: {exc}")
 
     if args.json:
-        print(json.dumps({"status": "downloaded", "path": str(out_path),
-                          "size_bytes": out_path.stat().st_size}, default=str))
+        emit_json({"status": "downloaded", "path": str(out_path),
+                   "size_bytes": out_path.stat().st_size})
     else:
         print(f"✅ Downloaded {out_path.stat().st_size} bytes to {out_path}")
     return 0

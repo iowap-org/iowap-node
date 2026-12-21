@@ -23,6 +23,12 @@ from nodes.common.forward import (
     apply_forward_slot,
     forward_hint,
 )
+from nodes.common.cli.json_contract import (
+    emit_json,
+    fail,
+    http_error_code,
+    normalize_stage_results,
+)
 from nodes.common.relay_client import RelayClient
 
 
@@ -91,14 +97,16 @@ def _cmd_task_submit(client: RelayClient, args) -> int:
         )
     except httpx.HTTPStatusError as exc:
         code, _message = _parse_relay_error(exc.response)
-        print(f"submit failed: HTTP {exc.response.status_code}: {exc.response.text.strip()}",
-              file=sys.stderr)
         hint = forward_hint(code)
-        if hint:
-            print(f"hint: {hint}", file=sys.stderr)
-        return 1
+        return fail(
+            args,
+            code or http_error_code(exc.response.status_code),
+            f"submit failed: HTTP {exc.response.status_code}: {exc.response.text.strip()}",
+            hint=hint,
+            http_status=exc.response.status_code,
+        )
     if args.json:
-        print(json.dumps(resp, default=str))
+        emit_json(resp)
         return 0
     print(json.dumps(resp, indent=2, default=str))
     return 0
@@ -107,10 +115,9 @@ def _cmd_task_submit(client: RelayClient, args) -> int:
 def _cmd_task_result(client: RelayClient, args) -> int:
     data = client.get_task(args.task_id)
     if "error" in data:
-        print(f"Task {args.task_id}: {data['error']}", file=sys.stderr)
-        return 1
+        return fail(args, "not_found", f"Task {args.task_id}: {data['error']}")
     if args.json:
-        print(json.dumps(data, default=str))
+        emit_json(normalize_stage_results(data))
         return 0
     _print_task_result(data)
     return 0
@@ -135,13 +142,14 @@ def _cmd_task_list(client: RelayClient, args) -> int:
     except httpx.HTTPStatusError as exc:
         code, message = _parse_relay_error(exc.response)
         detail = f"{code}: {message}" if code else message
-        print(
+        return fail(
+            args,
+            code or http_error_code(exc.response.status_code),
             f"task list failed: HTTP {exc.response.status_code}: {detail}",
-            file=sys.stderr,
+            http_status=exc.response.status_code,
         )
-        return 1
     if args.json:
-        print(json.dumps(data, default=str))
+        emit_json(data)
         return 0
     tasks = sorted(
         data.get("tasks", []),
@@ -172,21 +180,20 @@ def _cmd_task_note(client: RelayClient, args) -> int:
     """
     task_id = args.task_id or os.environ.get("RELAY_TASK_ID")
     if not task_id:
-        print(
-            "note: no task_id and no RELAY_TASK_ID in env",
-            file=sys.stderr,
-        )
-        return 1
+        return fail(args, "invalid_argument", "note: no task_id and no RELAY_TASK_ID in env")
     try:
         data = client.add_task_note(task_id, args.message)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
-            print(f"Task {task_id} not found", file=sys.stderr)
-            return 1
-        print(f"Error: {exc.response.status_code} {exc.response.text}", file=sys.stderr)
-        return 1
+            return fail(args, "not_found", f"Task {task_id} not found", http_status=404)
+        return fail(
+            args,
+            http_error_code(exc.response.status_code),
+            f"Error: {exc.response.status_code} {exc.response.text}",
+            http_status=exc.response.status_code,
+        )
     if args.json:
-        print(json.dumps(data, default=str))
+        emit_json(data)
         return 0
     print(f"✅ Note added to task {data.get('task_id', task_id)}")
     print(f"   {data.get('message', '')} ({data.get('created_at', '')})")
@@ -196,13 +203,13 @@ def _cmd_task_note(client: RelayClient, args) -> int:
 def _cmd_task_wait(client: RelayClient, args) -> int:
     task_id = args.task_id
     interval = max(1, args.interval)
+    progress_stream = sys.stderr if args.json else sys.stdout
 
     last_note_count = 0
     while True:
         data = client.get_task(task_id)
         if "error" in data:
-            print(f"Task {task_id}: {data['error']}", file=sys.stderr)
-            return 1
+            return fail(args, "not_found", f"Task {task_id}: {data['error']}")
 
         task = data.get("task", {})
         status = task.get("status", "unknown")
@@ -211,12 +218,16 @@ def _cmd_task_wait(client: RelayClient, args) -> int:
         notes = data.get("notes", [])
         if len(notes) > last_note_count:
             for n in notes[last_note_count:]:
-                print(f"\n💬 [{n.get('node_id', '?')}] {n.get('message', '')} ({n.get('created_at', '?')})")
+                print(
+                    f"\n💬 [{n.get('node_id', '?')}] {n.get('message', '')} "
+                    f"({n.get('created_at', '?')})",
+                    file=progress_stream,
+                )
             last_note_count = len(notes)
 
         if status in ("completed", "failed", "timed_out"):
             if args.json:
-                print(json.dumps(data, default=str))
+                emit_json(normalize_stage_results(data))
                 return 0 if status == "completed" else 1
             print(f"\n✅ Task {task_id} — {status}\n")
             _print_task_result(data)
@@ -226,7 +237,12 @@ def _cmd_task_wait(client: RelayClient, args) -> int:
         stages = data.get("stages", [])
         done = sum(1 for s in stages if s.get("status") == "completed")
         total = len(stages)
-        print(f"\r⏳ {status} — {done}/{total} stages completed...", end="", flush=True)
+        print(
+            f"\r⏳ {status} — {done}/{total} stages completed...",
+            end="",
+            flush=True,
+            file=progress_stream,
+        )
         time.sleep(interval)
 
 

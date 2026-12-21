@@ -81,7 +81,7 @@ def test_status_json_shape(monkeypatch, capsys) -> None:
         "latest_version": "0.1.2", "error": None})
     rc = cli_mcp._cmd_mcp_status(argparse.Namespace(json=True, log_level="ERROR"))
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["data"]
     assert out["toolkit"]["installed"] is True
     assert out["pypi_latest"] == "0.1.2"
     assert out["discovery"]["installed"] is True
@@ -95,7 +95,7 @@ def test_status_absent_is_data(monkeypatch, capsys) -> None:
         "latest_version": "0.1.2", "error": None})
     rc = cli_mcp._cmd_mcp_status(argparse.Namespace(json=True, log_level="ERROR"))
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["data"]
     assert out["toolkit"]["installed"] is False
 
 

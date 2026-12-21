@@ -323,18 +323,33 @@ def _cmd_relay_set(args: Any) -> int:
     """node-cli relay set — pin the relay URL or re-enable discovery."""
     from nodes.common import node_utils
 
+    from nodes.common.cli.json_contract import CliError, emit_json
+
     server_url = getattr(args, "server_url", None)
     discover = getattr(args, "discover", False)
     if server_url and discover:
-        print("--server-url and --discover are mutually exclusive")
-        raise SystemExit(2)
+        raise CliError(
+            "invalid_argument",
+            "--server-url and --discover are mutually exclusive",
+            2,
+        )
     if not server_url and not discover:
-        print("nothing to do: pass --server-url <url> or --discover")
-        raise SystemExit(2)
+        raise CliError(
+            "invalid_argument",
+            "nothing to do: pass --server-url <url> or --discover",
+            2,
+        )
     cfg = load_config()
     if server_url:
         cfg["base_url"] = server_url
         node_utils.write_json_atomic(node_utils.CONFIG_PATH, cfg)
+        if getattr(args, "json", False):
+            emit_json({
+                "base_url": server_url,
+                "mode": "pinned",
+                "config_path": str(node_utils.CONFIG_PATH),
+            })
+            return 0
         print(f"pinned relay base_url: {server_url}")
         print(f"  written to {node_utils.CONFIG_PATH} (discovery disabled)")
     else:
@@ -349,9 +364,20 @@ def _cmd_relay_set(args: Any) -> int:
             meta = node_utils.load_meta()
         except FileNotFoundError:
             meta = None
+        meta_pin_removed = False
         if meta is not None and "base_url" in meta:
             del meta["base_url"]
             node_utils.save_meta(meta)
+            meta_pin_removed = True
+        if getattr(args, "json", False):
+            emit_json({
+                "base_url": None,
+                "mode": "discover",
+                "meta_pin_removed": meta_pin_removed,
+                "config_path": str(node_utils.CONFIG_PATH),
+            })
+            return 0
+        if meta_pin_removed:
             print(f"  removed state-file pin from {node_utils.META_PATH}")
         print("base_url pin removed — discovery enabled (targeted mDNS by service name)")
         print(f"  written to {node_utils.CONFIG_PATH}")
@@ -360,16 +386,25 @@ def _cmd_relay_set(args: Any) -> int:
 
 def _cmd_relay_discover(args: Any) -> int:
     """node-cli relay discover — targeted mDNS lookup, prints the URL."""
+    from nodes.common.cli.json_contract import emit_json, fail
+
     service_name = getattr(args, "name", None)
     timeout = float(getattr(args, "timeout", 2.0) or 2.0)
     url = discover_relay(service_name=service_name, timeout=timeout)
     if url is None:
         expected = service_name or _mdns_service_name(load_config())
-        print(
+        return fail(
+            args,
+            "not_found",
             f"relay not found: no mDNS service named {expected!r} "
-            f"(_http._tcp, watched {timeout}s)"
+            f"(_http._tcp, watched {timeout}s)",
         )
-        return 1
+    if getattr(args, "json", False):
+        emit_json({
+            "url": url,
+            "service": service_name or _mdns_service_name(load_config()),
+        })
+        return 0
     print(url)
     if not service_name:
         print(f"  service: {_mdns_service_name(load_config())} (_http._tcp)")

@@ -102,8 +102,10 @@ def test_complete_without_ids_exits_1_with_message(fake_client, result_file, mon
     args = _ns(stage_id="", task=None, result_file=str(result_file))
     rc = node_cli._cmd_complete(fake_client, args)
     assert rc == 1
-    err = capsys.readouterr().err
-    assert "RELAY_TASK_ID" in err
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["v"] == 1 and payload["ok"] is False
+    assert payload["error"]["code"] == "invalid_argument"
+    assert "RELAY_TASK_ID" in payload["error"]["message"]
     # the client was NEVER called.
     fake_client.complete.assert_not_called()
 
@@ -137,8 +139,10 @@ def test_note_without_ids_exits_1_with_message(fake_client, monkeypatch, capsys)
     args = _ns(task_id=None, message="hello")
     rc = cli_task._cmd_task_note(fake_client, args)
     assert rc == 1
-    err = capsys.readouterr().err
-    assert "RELAY_TASK_ID" in err
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "invalid_argument"
+    assert "RELAY_TASK_ID" in payload["error"]["message"]
     fake_client.add_task_note.assert_not_called()
 
 
@@ -164,4 +168,7 @@ def test_note_404_maps_to_exit_1(fake_client, monkeypatch, capsys):
     args = _ns(task_id=None, message="hello")
     rc = cli_task._cmd_task_note(fake_client, args)
     assert rc == 1
-    assert "not found" in capsys.readouterr().err
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "not_found"
+    assert "not found" in payload["error"]["message"]

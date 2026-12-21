@@ -168,9 +168,10 @@ def test_server_health_json(isolated_relay_dir, monkeypatch, capsys):
     monkeypatch.setattr(cli_server, "probe_server_endpoint", lambda base, **kw: dict(PROBE_OK))
     rc = node_cli.main(["--json", "server", "health", "http://192.0.2.60:8788"])
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True
-    assert out["nodes_online"] == 4
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["v"] == 1 and payload["ok"] is True
+    assert payload["data"]["ok"] is True
+    assert payload["data"]["nodes_online"] == 4
 
 
 def test_server_health_pretty_print(isolated_relay_dir, monkeypatch, capsys):

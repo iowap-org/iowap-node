@@ -9,11 +9,10 @@ stays decoupled.
 
 from __future__ import annotations
 
-import json
-import sys
 from typing import Optional
 
 import nodes.common.node_cli as _cli
+from nodes.common.cli.json_contract import emit_json, fail
 from nodes.common.node_config import load_active_profile, load_active_status, write_active_status
 from nodes.common.node_utils import load_meta
 from nodes.common.relay_client import RelayClient
@@ -26,12 +25,11 @@ def _cmd_node_list(client: RelayClient, args) -> int:
         resp.raise_for_status()
         data = resp.json()
     except Exception as exc:
-        print(f"failed to query nodes: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "network_error", f"failed to query nodes: {exc}")
 
     nodes = data.get("nodes", [])
     if args.json:
-        print(json.dumps(nodes, default=str))
+        emit_json(nodes)
         return 0
     if not nodes:
         print("(no nodes registered on the server)")
@@ -68,8 +66,7 @@ def _cmd_node_info(client: RelayClient, args) -> int:
         resp.raise_for_status()
         data = resp.json()
     except Exception as exc:
-        print(f"failed to query nodes: {exc}", file=sys.stderr)
-        return 1
+        return fail(args, "network_error", f"failed to query nodes: {exc}")
 
     nodes = data.get("nodes", [])
     # Some older server versions treat ``status=all`` as a literal status filter
@@ -89,11 +86,10 @@ def _cmd_node_info(client: RelayClient, args) -> int:
             break
 
     if not node:
-        print(f"Node '{args.node_id}' not found.")
-        return 1
+        return fail(args, "not_found", f"Node '{args.node_id}' not found.")
 
     if args.json:
-        print(json.dumps(node, default=str))
+        emit_json(node)
         return 0
     print(f"Node:        {node.get('node_name', '?')}")
     print(f"ID:          {node.get('node_id', '?')}")
@@ -161,7 +157,7 @@ def _cmd_node_busy(client: RelayClient, args) -> int:
         caps = load_active_profile()
         client.heartbeat(caps, {})
     if args.json:
-        print(json.dumps({"status": "busy", "persisted": True, "once": bool(args.once)}))
+        emit_json({"status": "busy", "persisted": True, "once": bool(args.once)})
         return 0
     print("✅ Node marked busy — next heartbeat will forward the new status.")
     if not args.once:
@@ -176,7 +172,7 @@ def _cmd_node_idle(client: RelayClient, args) -> int:
         caps = load_active_profile()
         client.heartbeat(caps, {})
     if args.json:
-        print(json.dumps({"status": "idle", "persisted": True, "once": bool(args.once)}))
+        emit_json({"status": "idle", "persisted": True, "once": bool(args.once)})
         return 0
     print("✅ Node marked idle — next heartbeat will forward the new status.")
     if not args.once:
@@ -196,7 +192,7 @@ def _cmd_node_clear_status(client: RelayClient, args) -> int:
         caps = load_active_profile()
         client.heartbeat(caps, {})
     if args.json:
-        print(json.dumps({"status": None, "persisted": True, "once": bool(args.once)}))
+        emit_json({"status": None, "persisted": True, "once": bool(args.once)})
         return 0
     print("✅ Explicit node status cleared — auto handling restored.")
     return 0
@@ -231,13 +227,13 @@ def _cmd_node_status(client: RelayClient, args) -> int:
         _cli.log.warning("could not query server-side node status: %s", exc)
 
     if args.json:
-        print(json.dumps({
+        emit_json({
             "node_id": meta.get("node_id"),
             "requested_status": requested,
             "server_status": server_status,
             "load": server_load,
             "queue_depth": server_queue,
-        }, default=str))
+        })
         return 0
     print(f"Node:             {meta.get('node_name', meta.get('node_id', '?'))}")
     print(f"Requested status: {requested or '(auto)'}")
